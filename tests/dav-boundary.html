@@ -1,0 +1,41 @@
+<!doctype html><meta charset="utf-8"><title>WebDAV 默认传输边界</title><pre></pre>
+<script type="module">
+import {transfer,transferLimits} from '../dist/dav-transfer.js';
+import {contentHash} from '../dist/binary-attachments.js';
+import {makeDeltaFile} from '../dist/backup.js';
+const out=document.querySelector('pre'),check=(ok,message)=>{if(!ok)throw Error(message);out.textContent+='✓ '+message+'\n'};
+try{
+ // Use ?large for an actual >1 GiB Blob and >128 MiB UTF-8 operation. Reuse a
+ // Blob slice for the repeating part to keep the host fixture memory bounded.
+ const large=new URLSearchParams(location.search).has('large');
+ const limits=large?transferLimits:{...transferLimits,commitBytes:128*1024,assetBytes:1024*1024,chunkBytes:8192};
+ const pieces=new Map(),commits=[];
+ let puts=0,max=0;
+ const io=transfer({limits,hashFile:contentHash,makeFile:makeDeltaFile,allowed:()=>true,
+  async put(hash,data){max=Math.max(max,data.size);pieces.set(hash,data);puts++},
+  read:async hash=>pieces.get(hash),
+  async publish(id,body){if(body.size>limits.commitBytes||await contentHash(body)!==id)throw Error('错误的提交大小或摘要');commits.push(body)}
+ });
+ const block=new Blob([new Uint8Array(limits.chunkBytes).fill(49)]);
+ const data=new Blob([...Array(limits.assetBytes/block.size).fill(block),'Z'],{type:'application/pdf'});
+ const hash=await contentHash(data);
+ const op=(id,set)=>({docId:'d',pageId:'p',targetId:id,opId:id,rev:1,type:'stroke.add',payload:{set}});
+ await io.upload({operations:[op('asset',{file:{asset:'sha256-'+hash}})],attachments:{[hash]:{data,type:data.type}}});
+ const result=await io.parse(commits.pop()),meta=result.pkg.remoteAssets[hash];
+ check(puts===129&&max===limits.chunkBytes&&meta.parts.length===129,'附件 '+data.size+' 字节按 '+max+' 字节分块，末块 1 字节');
+ const recovered=await io.download(hash,meta);
+ check(await contentHash(recovered.data)===hash&&await recovered.data.slice(-1).text()==='Z','整份附件重组后摘要和末字节一致');
+ const text='x'.repeat(limits.commitBytes)+'末';
+ await io.upload({operations:[op('long',{text})],attachments:{}});
+ const single=await io.parse(commits.pop());
+ check(single.size>limits.commitBytes&&single.pkg.operations[0].payload.set.text===text,'单条 '+single.size+' 字节操作的分片可精确还原');
+ const half=text.slice(0,limits.commitBytes/2);
+ await io.upload({operations:[op('a',{text:half}),op('b',{text:half})],attachments:{}});
+ check(commits.length===2,'合并后超过限制的两个操作分别提交');
+ for(const id of ['a','b']){
+  const {pkg}=await io.parse(commits.shift());
+  check(pkg.operations[0].opId===id&&pkg.operations[0].payload.set.text===half,'有序恢复已拆分提交 '+id);
+ }
+ out.textContent+='ALL PASSED';
+}catch(e){out.textContent+='FAIL '+e.stack;document.documentElement.dataset.result='fail'}
+</script>

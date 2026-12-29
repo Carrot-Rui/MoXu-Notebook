@@ -1,0 +1,509 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>应用端返回与桥接验收</title>
+<style>body{font:15px system-ui;color:#16332c}button{padding:7px 14px}li{margin:.35em 0}iframe{border:1px solid #bbb;width:100%;height:440px}</style>
+<h1>应用端返回与桥接验收</h1><button id="run">运行应用端验收</button><span id="summary" role="status"></span><ol id="checks"></ol><div id="host"></div>
+<script type="module">
+const q=s=>document.querySelector(s),delay=ms=>new Promise(resolve=>setTimeout(resolve,ms)),base=new URL(location.pathname.includes('/tests/')?'../dist/':'./',location.href);
+const assert=(yes,why)=>{if(!yes)throw Error(why)};
+async function until(fn,why,ms=5500){const end=performance.now()+ms;while(performance.now()<end){const value=await fn();if(value)return value;await delay(30)}throw Error(why)}
+const request=r=>new Promise((y,n)=>{r.onsuccess=()=>y(r.result);r.onerror=()=>n(r.error)});
+async function seed(name){
+ const op=indexedDB.open(name,3);
+ op.onupgradeneeded=()=>{const db=op.result;db.createObjectStore('files',{keyPath:'id'});db.createObjectStore('prefs');db.createObjectStore('pages',{keyPath:['doc','page']});db.createObjectStore('attachments',{keyPath:'id'});db.createObjectStore('journal')};
+ const db=await request(op),tx=db.transaction(['files','pages'],'readwrite');
+ tx.objectStore('files').put({id:'fixture',name:'导航验收',type:'note',parent:null,updated:1,pageIds:['first']});
+ tx.objectStore('pages').put({doc:'fixture',page:'first',data:{id:'first',type:'blank',w:595,h:842,strokes:[]}});
+ await new Promise((y,n)=>{tx.oncomplete=y;tx.onabort=n});db.close();
+}
+function bootstrap(db,android){
+ const original=indexedDB.open.bind(indexedDB);
+ indexedDB.open=(name,...rest)=>original(name==='moxu-notebook-local'?db:name,...rest);
+ window.qaCalls=[];window.qaErrors=[];window.qaImport=s=>import(s);
+ if(android){
+  window.MoxuAndroid={};window.MoxuPrivacy={};
+  let remote={};
+  window.MoxuSyncBridge={
+   configuration:()=>JSON.stringify(remote),httpRequest:()=>{window.qaCalls.push(['httpRequest'])},
+   configure:id=>{window.qaCalls.push(['configure']);remote={remoteId:'a'.repeat(64),url:'https://qa.example.invalid/notes/'};queueMicrotask(()=>window.moxuDavResponse(id,'{}'))}
+  };
+
+  for(const method of ['openPolicy','openPrivacySettings','showDiagnostics','exportDiagnostics','noteJsError','beginRecording','endRecording']){
+   window.MoxuPrivacy[method]=(...args)=>{window.qaCalls.push([method,...args]);return true};
+  }
+ }
+ window.addEventListener('error',e=>window.qaErrors.push(e.message));
+ window.addEventListener('unhandledrejection',e=>window.qaErrors.push(String(e.reason)));
+}
+async function mount(android){
+ const dbName='moxu-shell-'+crypto.randomUUID();await seed(dbName);
+ const frame=document.createElement('iframe');frame.allowFullscreen=true;frame.title=android?'安卓接口模拟环境':'网页环境';
+ const boot='<base href="'+base.href+'"><script>('+bootstrap.toString()+')('+JSON.stringify(dbName)+','+android+')<\/script>';
+ frame.srcdoc=(await(await fetch(new URL('index.html',base))).text()).replace('<head>','<head>'+boot);
+ q('#host').replaceChildren(frame);const win=frame.contentWindow;
+ await until(()=>frame.contentDocument?.querySelector('.shelfHeading'),'书架未就绪',12000);
+ const dom=frame.contentDocument,$=s=>dom.querySelector(s);
+ const clicked=async(s)=>{const b=await until(()=>$(s),'未找到 '+s);b.click();await delay(70)};
+ const back=()=>win.moxuHandleBack();
+ const editor=()=>win.qaImport('./editor.js');
+ return {frame,win,dom,dbName,$,clicked,back,editor};
+}
+async function rejectFileWrite(s,action,at=1){
+ const proto=s.win.IDBObjectStore.prototype,put=proto.put;
+ let writes=0,failures=0;
+ proto.put=function(...args){
+  if(this.name==='files'&&++writes===at){failures++;throw new s.win.DOMException('fixture','QuotaExceededError')}
+  return put.apply(this,args);
+ };
+ s.$('#toast').textContent='';
+ try{
+  await action();
+  await until(()=>s.$('#toast').textContent.includes('空间不足'),'未报告写入失败',12000);
+  assert(failures===1,'预期一次失败的文件写入');
+ }finally{proto.put=put}
+}
+async function pauseShelfWrites(s,action){
+ const {withInkDatabase}=await s.win.qaImport('./data.js');
+ let release;
+ const hold=withInkDatabase(()=>new Promise(resolve=>{release=resolve}));
+ await until(()=>release,'保存队列未暂停');
+ try{await action()}finally{release();await hold}
+}
+async function storedFiles(s){
+ const {withInkDatabase}=await s.win.qaImport('./data.js');
+ return withInkDatabase(async({db})=>new Map((await request(db.transaction('files').objectStore('files').getAll())).map(x=>[x.id,x])));
+}
+async function shelfFolders(s,...folders){
+ const {state,save}=await s.win.qaImport('./data.js');
+ const docs=folders.map(x=>({type:'folder',parent:null,name:x.id,updated:2,...x}));
+ await save(docs);state.items.push(...docs);s.$('[data-nav=all]').click();
+}
+function chooseMove(s,id,target){
+ s.$('[data-options="'+id+'"]').click();s.$('[data-act=move]').click();
+ s.$('[data-move-target="'+target+'"]').click();
+}
+function upload(s,selector,...files){
+ const dt=new s.win.DataTransfer(),field=s.$(selector);
+ for(const file of files)dt.items.add(file);
+ field.files=dt.files;field.dispatchEvent(new s.win.Event('change',{bubbles:true}));
+}
+async function enterImportFolder(s){
+ const {save,state}=await s.win.qaImport('./data.js');
+ const folder={id:'inbox',name:'收件箱',type:'folder',parent:null};
+ await save(folder);state.items.push(folder);
+ await s.clicked('[data-nav=all]');await s.clicked('[data-open=inbox]');
+}
+async function pendingTextImport(s){
+ const file=new s.win.File(['导入中的内容'],'待导入.txt',{type:'text/plain'}),read=file.text.bind(file);
+ let resume;
+ file.text=async()=>{const text=await read();await new Promise(resolve=>{resume=resolve});return text};
+ const done=s.$('#documentFile').onchange({target:{files:[file]}});
+ await until(()=>resume,'文件导入未开始');
+ return ()=>{resume();return done};
+}
+async function provideMirror(s,blob){
+ const {BackupDigest}=await s.win.qaImport('./backup-digest.js'),hash=new BackupDigest();
+ const bytes=new Uint8Array(await blob.arrayBuffer()),name='base-qa.moxu';hash.update(bytes);
+ const manifest={head:name,files:[{name,size:bytes.length,sha256:hash.finish()}]};
+ s.win.MoxuMirror={
+  listMirrorSnapshots:()=>JSON.stringify(manifest),
+  readMirrorChunk:(_,at,size)=>btoa(String.fromCharCode(...bytes.subarray(at,at+size)))
+ };
+}
+q('#run').onclick=async()=>{
+ const listing=q('#checks'),dbs=[];
+ let passed=0,failed=0,s;
+ q('#run').disabled=true;listing.replaceChildren();
+ async function test(name,fn){const li=document.createElement('li');listing.append(li);li.textContent='运行中 · '+name;
+  try{await fn();li.textContent='通过 · '+name;passed++}catch(e){li.textContent='失败 · '+name+' · '+(e.message||e);failed++}}
+ try{
+  s=await mount(true);dbs.push(s.dbName);
+  await test('书架根级将返回交给 Android，选择笔记后由页面处理',async()=>{
+   assert(typeof s.win.moxuHandleBack==='function'&&s.back()===false,'根级接口应同步返回 false');
+   assert(!s.win.history.state?.moxuBack,'Android 宿主不应重复注册网页返回哨兵');
+   await s.clicked('[data-open=fixture]');await until(()=>s.$('#wetInk')?.onpointerdown,'未进入编辑器');
+  });
+  await test('系统返回关闭当前工具弹层并保留编辑器',async()=>{
+   const ed=await s.editor();await ed.editorAction('editorMore');
+   const card=await until(()=>s.$('#editor-more-popover'),'更多弹层未打开');card.querySelector('[data-menu-open=view]').click();
+   assert(s.back()===true,'未认领弹层返回');await until(()=>!s.$('#editor-more-popover')&&s.$('#wetInk'),'弹层关闭时丢失编辑器');
+  });
+  await test('有对话框的专注模式先关闭对话框，再退出专注模式',async()=>{
+   const ed=await s.editor();await ed.editorAction('focusMode');await until(()=>s.$('.editorShell[data-zen]'),'专注模式未激活');
+   const ui=await s.win.qaImport('./ui.js');ui.modal('确认测试','<p>系统返回应先关闭此对话框。</p>');
+   assert(s.back()===true,'对话框没有消耗返回');await until(()=>!s.$('#dialog').open,'未关闭对话框');assert(s.$('.editorShell[data-zen]'),'误退出专注模式');
+   assert(s.back()===true,'专注模式未消耗返回');await until(()=>!s.$('.editorShell[data-zen]')&&s.$('#wetInk'),'未单独关闭专注模式');
+  });
+  await test('落笔后立即系统返回，先持久化笔迹再返回书架',async()=>{
+   const wet=s.$('#wetInk'),dry=s.$('#ink');await until(()=>dry.width>300&&wet.clientWidth,'画布未准备好');
+   const m=dry.getContext('2d').getTransform(),dpr=dry.width/dry.clientWidth,r=wet.getBoundingClientRect(),x=r.left+(m.e+m.a*(170-595/2))/dpr,y=r.top+(m.f+m.d*96)/dpr;
+   wet.setPointerCapture=()=>{};
+   for(const [i,type] of ['down','move','up'].entries())wet.dispatchEvent(new s.win.PointerEvent('pointer'+type,{bubbles:true,button:type==='move'?-1:0,buttons:i===2?0:1,pointerType:'pen',pointerId:43,clientX:x+i*18,clientY:y+2*i,pressure:i===2?0:.7}));
+   assert(s.back()===true,'未认领编辑器返回');await until(()=>s.$('[data-open=fixture]'),'保存后没有回到书架');
+   const db=await request(indexedDB.open(s.dbName));try{const page=await request(db.transaction('pages').objectStore('pages').get(['fixture','first']));assert(page.data.strokes.length===1&&page.data.strokes[0].points.length>=2,'返回时笔迹尚未写入数据库')}finally{db.close()}
+   assert(s.back()===false,'回到书架后应将返回交给系统');
+  });
+  await test('表单仍支持文本选择，画布与工具按钮不显示系统选区',async()=>{
+   const input=s.$('#search'),button=s.$('[data-act=settings]'),styles=v=>s.win.getComputedStyle(v);
+   assert(input&&button,'缺少可测试的表单控件');
+   assert(styles(input).userSelect!=='none'&&styles(button).userSelect==='none','输入或按钮的选择策略错误');
+   assert(['contain','none'].includes(styles(s.dom.documentElement).overscrollBehaviorY)||['contain','none'].includes(styles(s.dom.body).overscrollBehaviorY),'全局仍启用弹性滚动');
+  });
+  await test('Android 设置调用隐私和诊断接口',async()=>{
+   await s.clicked('[data-act=settings]');const dlg=s.$('#dialog');
+   const items=[['privacySettings','openPrivacySettings'],['exportDiagnostics','exportDiagnostics']];
+   for(const [action,method] of items){const b=dlg.querySelector('[data-act="'+action+'"]');assert(b,'缺少 '+action+' 入口');b.click();await until(()=>s.win.qaCalls.some(c=>c[0]===method),'未调用 '+method)}
+   if(dlg.open)s.back();await until(()=>!dlg.open,'设置未关闭');
+  });
+  await test('镜像目录选择通过系统回调返回，恢复前要求明确确认',async()=>{
+   let folder='';s.win.MoxuMirror={
+    listMirrorSnapshots:()=>JSON.stringify({files:[],folder,updated:0}),
+    chooseMirrorDirectory:()=>{folder='受测试的系统目录';s.win.qaCalls.push(['chooseDirectory']);queueMicrotask(()=>s.win.dispatchEvent(new s.win.CustomEvent('moxu-mirror-directory',{detail:{ok:true}})));return true}
+   };
+   await s.clicked('[data-act=settings]');await s.clicked('[data-act=mirrorSettings]');
+   await s.clicked('[data-act=mirrorFolder]');await until(()=>s.win.qaCalls.some(c=>c[0]==='chooseDirectory'),'未启动系统目录授权');
+   await s.clicked('[data-act=mirrorRecover]');assert(s.$('[data-act=confirmMirrorRestore]'),'恢复未要求明确确认');s.back();await until(()=>!s.$('#dialog').open,'镜像弹层未关闭');
+  });
+  await test('WebDAV 原生账号回调驱动同步按钮；未录入凭据前不联网',async()=>{
+   await s.clicked('[data-act=settings]');await s.clicked('[data-act=webdavSettings]');
+   assert(s.$('#webDavNow').disabled&&!s.win.qaCalls.some(c=>c[0]==='httpRequest'),'未设置账号就同步');
+   await s.clicked('#webDavAccount');await until(()=>s.$('#webDavNow')&&!s.$('#webDavNow').disabled,'账号回调没有启用同步');
+   assert(s.$('#dialog').textContent.includes('https://qa.example.invalid/notes/'),'测试服务地址未回显');
+   s.back();await until(()=>!s.$('#dialog').open,'WebDAV 弹层未关闭');
+  });
+  await test('完整备份等待系统写入确认，取消后可重新导出',async()=>{
+   const bridge=s.win.MoxuAndroid;
+   let requestId,launches=0;
+   Object.assign(bridge,{beginBackup:()=>true,writeBackupText:()=>true,cancelExport(){},
+    finishExportConfirmed(name,type,id){requestId=id;launches++;return true}});
+   const answer=detail=>s.win.dispatchEvent(new s.win.CustomEvent('moxu-export-result',{detail:{requestId,...detail}}));
+   try{
+    for(const canceled of [true,false]){
+     requestId=null;
+     await s.clicked('[data-act=settings]');await s.clicked('[data-act=exportBackup]');
+     await until(()=>requestId,'未收到保存请求');
+     assert(s.$('#backupWriteStatus')?.textContent.includes('等待系统')&&s.$('#dialog').open,'导出期间没有持续显示进度');
+     assert(!s.$('#toast').textContent.includes('已保存'),'提前报告文件已保存');
+     answer({ok:!canceled,canceled});
+     await until(()=>!s.$('#dialog').open&&s.$('#toast').textContent.includes(canceled?'已取消':'备份已保存'),'系统反馈没有体现在导出结果');
+    }
+    assert(launches===2,'重复启动系统保存窗口');
+   }finally{
+    if(requestId)answer({canceled:true});
+    for(const key of ['beginBackup','writeBackupText','cancelExport','finishExportConfirmed'])delete bridge[key];
+    if(s.$('#dialog').open)s.back();
+   }
+  });
+  await test('模拟原生环境无未处理脚本错误',()=>assert(!s.win.qaErrors.length,s.win.qaErrors.join(' / ')));
+  await test('应用端导入失败会释放本次 PDF，重试成功后保留原文',async()=>{
+   const {testNativeFiles,externalPdfFixture}=await s.win.qaImport(new URL('large-pdf-fixture.mjs',location.href).href);
+   const {pdfWindow}=await s.win.qaImport('./managed-pdf.js'),{state}=await s.win.qaImport('./data.js');
+   const native=testNativeFiles(),file=await externalPdfFixture(1),prior=native.add(file);
+   let picked;
+   try{
+    s.win.MoxuAndroid.choosePdf=requestId=>{
+     picked=native.add(file);
+     queueMicrotask(()=>s.win.dispatchEvent(new s.win.CustomEvent('moxu-pdf-picked',{detail:{requestId,file:picked}})));
+     return true;
+    };
+    const pick=async()=>{await s.clicked('[data-act=new]');await s.clicked('[data-act=pdf]')};
+    await rejectFileWrite(s,pick);
+    await until(()=>s.$('#toast').textContent.includes('导入失败'),'没有反馈导入失败');
+    const readable=source=>pdfWindow(source,0,5).then(data=>new TextDecoder().decode(data)==='%PDF-',()=>false);
+    assert(!await readable(picked),'数据库拒绝写入后仍留有本次导入的 PDF');
+    assert(await readable(prior)&&state.items.length===1,'误删原有 PDF 或错误保留导入记录');
+    await pick();await until(()=>s.$('#wetInk')?.onpointerdown,'重试无法打开 PDF',12000);
+    assert(state.items.length===2&&state.items.some(x=>x.pdf?.fileId===picked.fileId)&&await readable(picked),'重试时原文丢失或重复导入');
+    s.back();await until(()=>s.$('.shelfHeading'),'未返回书架');
+   }finally{native.restore()}
+  });
+  s.frame.remove();s=await mount(true);dbs.push(s.dbName);
+  await test('慢速 PDF 导入完成时保留正在书写的另一篇笔记',async()=>{
+   const {testNativeFiles,externalPdfFixture}=await s.win.qaImport(new URL('large-pdf-fixture.mjs',location.href).href);
+   const {state}=await s.win.qaImport('./data.js'),native=testNativeFiles();
+   let token;
+   try{
+    const file=native.add(await externalPdfFixture(1));
+    s.win.MoxuAndroid.choosePdf=id=>{token=id;return true};
+    await s.clicked('[data-act=new]');await s.clicked('[data-act=pdf]');
+    await until(()=>token&&!s.$('#dialog').open,'选择器没有就绪');
+    await s.clicked('[data-open=fixture]');await until(()=>s.$('#wetInk')?.onpointerdown,'未打开另一篇手写笔记');
+    const canvas=s.$('#wetInk');
+    s.win.dispatchEvent(new s.win.CustomEvent('moxu-pdf-picked',{detail:{requestId:token,file}}));
+    await until(()=>state.items.length===2&&s.$('#toast').textContent.includes('PDF 已'),'后台导入没有保存');
+    assert(s.$('#wetInk')===canvas&&(await s.editor()).importPageTarget()?.doc.id==='fixture','导入结果抢占了当前编辑器');
+    s.back();await until(()=>s.$('.shelfHeading'),'未返回书架');
+    assert(s.$('[data-open="'+state.items.find(x=>x.pdf).id+'"]'),'导入的文件未出现在书架');
+   }finally{native.restore()}
+  });
+  s.frame.remove();s=await mount(true);dbs.push(s.dbName);
+  await test('PDF 保存后打开编辑器失败，书架仍保留可读的原文且可以重开',async()=>{
+   const {testNativeFiles,externalPdfFixture}=await s.win.qaImport(new URL('large-pdf-fixture.mjs',location.href).href);
+   const {state}=await s.win.qaImport('./data.js'),{pdfWindow}=await s.win.qaImport('./managed-pdf.js');
+   const native=testNativeFiles(),file=native.add(await externalPdfFixture(1)),root=s.$('#app');
+   const html=Object.getOwnPropertyDescriptor(s.win.Element.prototype,'innerHTML');
+   try{
+    s.win.MoxuAndroid.choosePdf=requestId=>{
+     queueMicrotask(()=>s.win.dispatchEvent(new s.win.CustomEvent('moxu-pdf-picked',{detail:{requestId,file}})));
+     return true;
+    };
+    Object.defineProperty(root,'innerHTML',{...html,set(text){
+     if(text.includes('class="editorShell"'))throw Error('模拟编辑器初始化失败');
+     html.set.call(this,text);
+    }});
+    await s.clicked('[data-act=new]');await s.clicked('[data-act=pdf]');
+    await until(()=>s.$('#toast').textContent.includes('文件已保存'),'没有区分打开失败与保存失败');
+    delete root.innerHTML;
+    const saved=state.items.find(doc=>doc.pdf?.fileId===file.fileId);
+    assert(saved&&state.items.length===2&&new TextDecoder().decode(await pdfWindow(file,0,5))==='%PDF-','已保存文件的原文被误删');
+    await until(()=>!s.$('#dialog').open,'导入弹窗未关闭');
+    await s.clicked('[data-open="'+saved.id+'"]');await until(()=>s.$('#wetInk')?.onpointerdown,'无法重开已保存 PDF');
+   }finally{delete root.innerHTML;native.restore()}
+  });
+  s.frame.remove();s=await mount(true);dbs.push(s.dbName);
+  await test('批量导入与追加 PDF 写入失败会清理副本并恢复目标页、附件、修改时间',async()=>{
+   const {externalPdfFixture}=await s.win.qaImport(new URL('large-pdf-fixture.mjs',location.href).href);
+   const {item,state}=await s.win.qaImport('./data.js'),large=await externalPdfFixture(51);
+   const text=new s.win.File(['测试文档'],'笔记.txt',{type:'text/plain'});
+   const dir=await (await s.win.navigator.storage.getDirectory()).getDirectoryHandle('moxu-pdf-sources',{create:true});
+   const names=async()=>{const result=[];for await(const key of dir.keys())result.push(key);return result.sort().join()};
+   const beforeFiles=await names();
+   await rejectFileWrite(s,()=>upload(s,'#documentFile',large,text));
+   await until(()=>s.$('#toast').textContent.includes('导入失败'),'批量导入没有回报失败');
+   assert(state.items.length===1&&await names()===beforeFiles,'批量导入失败后仍留有文件或记录');
+   await s.clicked('[data-open=fixture]');await until(()=>s.$('#wetInk')?.onpointerdown,'没有打开目标笔记');
+   const doc=item('fixture'),prior={pages:doc.pages,pdfAssets:doc.pdfAssets,updated:doc.updated,lastPage:doc.lastPage};
+   s.$('#documentFile').click=()=>{};
+   await (await s.editor()).editorAction('workspace');await s.clicked('[data-act=importIntoNote]');
+   await rejectFileWrite(s,()=>upload(s,'#documentFile',large));
+   await until(()=>s.$('#toast').textContent.includes('导入失败'),'追加页面没有回报失败');
+   assert(await names()===beforeFiles,'追加失败后仍留有原文');
+   for(const key of Object.keys(prior))assert(doc[key]===prior[key],'追加失败后改变了 '+key);
+   assert(!s.win.qaErrors.length,s.win.qaErrors.join(' / '));
+  });
+  for(const action of ['rename','star','delete']){
+   s.frame.remove();s=await mount(true);dbs.push(s.dbName);
+   await test(({rename:'重命名',star:'收藏',delete:'移至回收站'})[action]+'写入失败时保留书架原状及修改时间',async()=>{
+    const {item}=await s.win.qaImport('./data.js'),before={...item('fixture')};
+    await s.clicked('[data-options=fixture]');
+    await rejectFileWrite(s,async()=>{
+     await s.clicked('[data-act='+action+']');
+     if(action==='rename'){s.$('#name').value='失败的重命名';s.$('#renameForm').requestSubmit()}
+    });
+    const current=item('fixture');
+    assert(['name','star','deleted','updated'].every(key=>current[key]===before[key]),'失败的操作修改了内存中的笔记');
+    assert(!s.win.qaErrors.length,s.win.qaErrors.join(' / '));
+    if(action==='rename'){
+     assert(s.$('#dialog').open&&s.$('#name').value==='失败的重命名'&&!s.$('#name').readOnly&&!s.$('#name').disabled,'输入内容丢失或无法修改重试');
+     s.$('#renameForm').requestSubmit();
+     await until(()=>!s.$('#dialog').open&&item('fixture').name==='失败的重命名','重试未保存');
+    }
+   });
+  }
+  s.frame.remove();s=await mount(true);dbs.push(s.dbName);
+  await test('重命名尚未提交时关闭并收藏，两次操作在书架和数据库中都保留',async()=>{
+   const {item}=await s.win.qaImport('./data.js');
+   await pauseShelfWrites(s,async()=>{
+    s.$('[data-options=fixture]').click();s.$('[data-act=rename]').click();
+    s.$('#name').value='新名称';s.$('#renameForm').requestSubmit();
+    s.back();await until(()=>!s.$('#dialog').open,'无法关闭重命名');
+    s.$('[data-options=fixture]').click();s.$('[data-act=star]').click();
+   });
+   await until(()=>item('fixture').star,'没有保存收藏');
+   const row=(await storedFiles(s)).get('fixture');
+   assert(row.star&&row.name==='新名称'&&item('fixture').name==='新名称','收藏覆盖了已经保存的新名称');
+   assert(!s.win.qaErrors.length,s.win.qaErrors.join(' / '));
+  });
+  s.frame.remove();s=await mount(true);dbs.push(s.dbName);
+  await test('旧菜单的保存完成时保留后来打开的重命名输入框',async()=>{
+   const {item}=await s.win.qaImport('./data.js');
+   await pauseShelfWrites(s,async()=>{
+    s.$('[data-options=fixture]').click();s.$('[data-act=star]').click();
+    s.back();await until(()=>!s.$('#dialog').open,'无法关闭收藏菜单');
+    s.$('[data-options=fixture]').click();s.$('[data-act=rename]').click();s.$('#name').value='未提交的文字';
+   });
+   await until(()=>item('fixture').star,'没有保存收藏');
+   const dialog=s.$('#dialog');
+   assert(dialog.open&&dialog.dataset.motionState!=='closing'&&s.$('#name')?.value==='未提交的文字','旧操作关闭了新表单');
+  });
+  for(const reversed of [true,false]){
+   s.frame.remove();s=await mount(true);dbs.push(s.dbName);
+   await test(reversed?'连续反向移动文件夹不能形成父子循环':'移动前目标文件夹已被排队删除，文件保留在原处',async()=>{
+    const {item}=await s.win.qaImport('./data.js');
+    await shelfFolders(s,{id:'a'},{id:'b'});
+    // A regression would otherwise hang the renderer when it walks the cyclic tree.
+    const proto=s.win.IDBObjectStore.prototype,put=proto.put;
+    let cycle=false;
+    proto.put=function(row,...rest){
+     if(this.name==='files'&&row.id==='b'&&row.parent==='a'){cycle=true;throw Error('禁止写入循环目录')}
+     return put.call(this,row,...rest);
+    };
+    try{
+     await pauseShelfWrites(s,async()=>{
+      if(reversed)chooseMove(s,'a','b');
+      else{s.$('[data-options=a]').click();s.$('[data-act=delete]').click()}
+      s.back();await until(()=>!s.$('#dialog').open,'无法关闭第一个菜单');
+      chooseMove(s,reversed?'b':'fixture','a');
+     });
+     await until(()=>reversed?item('a').parent==='b':item('a').deleted,'第一次操作没有保存');
+     await until(()=>cycle||item('fixture').parent==='a'||s.$('#toast').textContent.includes('无法移动'),'第二次操作没有反馈');
+     const stored=await storedFiles(s);
+     assert(!cycle&&stored.get('b').parent===null&&stored.get('fixture').parent===null,'移动使用了过期的目录结构');
+     assert(!s.win.qaErrors.length,s.win.qaErrors.join(' / '));
+    }finally{proto.put=put}
+   });
+  }
+  s.frame.remove();s=await mount(true);dbs.push(s.dbName);
+  await test('批量移动只计入并更新实际改变位置的项目',async()=>{
+   const {item,save}=await s.win.qaImport('./data.js');
+   await shelfFolders(s,{id:'a'},{id:'b',parent:'a',star:true});
+   item('fixture').star=true;await save(item('fixture'));
+   s.$('[data-nav=star]').click();s.$('[data-act=multi]').click();s.$('[data-act=selectVisible]').click();
+   s.$('[data-act=batchMove]').click();s.$('[data-act=bulk-a]').click();
+   await until(()=>item('fixture').parent==='a','笔记没有移入目标');
+   const stored=await storedFiles(s);
+   assert(stored.get('b').updated===2&&item('b').updated===2&&s.$('#toast').textContent.includes('已移动 1 项'),'已在目标内的项目被重复计数或改变时间');
+  });
+  s.frame.remove();s=await mount(true);dbs.push(s.dbName);
+  await test('批量移入回收站第二项写满时整批回滚，选中项可以直接重试',async()=>{
+   const {item}=await s.win.qaImport('./data.js');
+   await shelfFolders(s,{id:'a'});
+   s.$('[data-act=multi]').click();s.$('[data-act=selectVisible]').click();
+   await rejectFileWrite(s,()=>s.$('[data-act=batchTrash]').click(),2);
+   const stored=await storedFiles(s);
+   for(const [id,time] of [['a',2],['fixture',1]])assert(!item(id).deleted&&!stored.get(id).deleted&&item(id).updated===time&&stored.get(id).updated===time&&s.$('[data-pick="'+id+'"]').checked,'部分写入或未保留已选项 '+id);
+   s.$('[data-act=batchTrash]').click();
+   await until(()=>item('fixture').deleted&&item('a').deleted,'批量操作无法重试');
+   assert(!s.win.qaErrors.length,s.win.qaErrors.join(' / '));
+  });
+  s.frame.remove();s=await mount(true);dbs.push(s.dbName);
+  await test('重命名保存期间不能继续输入后被旧值覆盖',async()=>{
+   const {item}=await s.win.qaImport('./data.js');
+   await pauseShelfWrites(s,async()=>{
+    s.$('[data-options=fixture]').click();s.$('[data-act=rename]').click();
+    const input=s.$('#name');input.value='已提交';s.$('#renameForm').requestSubmit();
+    assert(input.readOnly||input.disabled,'保存中的输入框仍可修改');
+   });
+   await until(()=>item('fixture').name==='已提交','重命名没有保存');
+  });
+  s.frame.remove();s=await mount(true);dbs.push(s.dbName);
+  await test('批量恢复文件夹和原先单独删除的子文件，保留原有层级',async()=>{
+   const {item,save}=await s.win.qaImport('./data.js');
+   await shelfFolders(s,{id:'outer',deleted:true},{id:'a',deleted:true,parent:'outer'});
+   Object.assign(item('fixture'),{parent:'a',deleted:true});await save(item('fixture'));
+   s.$('[data-nav=trash]').click();s.$('[data-act=multi]').click();
+   s.$('[data-pick=a]').click();s.$('[data-pick=fixture]').click();
+   s.$('[data-act=batchTrash]').click();
+   await until(()=>!item('fixture').deleted&&!item('a').deleted,'恢复没有完成');
+   const stored=await storedFiles(s);
+   assert(stored.get('outer').deleted&&stored.get('a').parent===null,'恢复时改变了未选中的父目录或未让文件夹可见');
+   assert(stored.get('fixture').parent==='a'&&item('fixture').parent==='a','恢复后子文件被移到了根目录');
+  });
+  s.frame.remove();s=await mount(true);dbs.push(s.dbName);
+  await test('确认覆盖期间本机发生修改，旧的确认框不能覆盖新内容',async()=>{
+   const {item,save}=await s.win.qaImport('./data.js'),{makeBackup}=await s.win.qaImport('./backup.js');
+   const file=new s.win.File([await makeBackup()],'restore.json',{type:'application/json'});
+   upload(s,'#backupFile',file);
+   await s.clicked('#confirmRestore');
+   const doc=item('fixture');doc.name='确认之后已保存';await save(doc);
+   await s.clicked('#restoreNow');
+   await until(()=>!s.$('#dialog').open||s.$('#dialog').textContent.includes('重新确认'),'未结束保存');
+   assert(s.$('#dialog').open&&item('fixture').name===doc.name,'已覆盖确认之后的本地修改');
+   const db=await request(indexedDB.open(s.dbName));
+   try{assert((await request(db.transaction('files').objectStore('files').get('fixture'))).name===doc.name,'数据库已被覆盖')}finally{db.close()}
+   assert(!s.$('#restoreNow')&&s.$('#confirmRestore'),'版本变化后没有回到备份预览，旧确认按钮仍可点击');
+   await s.clicked('#confirmRestore');await s.clicked('#restoreNow');
+   await until(()=>!s.$('#dialog').open&&item('fixture').name==='导航验收','重新确认后仍无法恢复');
+  });
+  for(const [action,label] of [['#restoreNow','覆盖恢复'],['#mergeRestore','合并备份'],['[data-act=confirmMirrorRestore]','镜像恢复']]){
+   s.frame.remove();s=await mount(true);dbs.push(s.dbName);
+   await test('文件仍在导入时暂停'+label+'，保留原文件夹和新文件',async()=>{
+    const {makeBackup,readBackup}=await s.win.qaImport('./backup.js'),backup=await makeBackup();
+    await enterImportFolder(s);
+    const finish=await pendingTextImport(s);
+    let waiting;
+    try{
+     if(action.startsWith('#')){
+      upload(s,'#backupFile',new s.win.File([backup],'restore.json'));
+      if(action==='#restoreNow')await s.clicked('#confirmRestore');
+     }else{
+      await provideMirror(s,backup);
+      await s.clicked('[data-act=settings]');await s.clicked('[data-act=mirrorSettings]');await s.clicked('[data-act=mirrorRecover]');
+     }
+     await s.clicked(action);
+     await until(()=>!s.$('#dialog').open||s.$('#dialog [role=status]')?.textContent.includes('导入'),'恢复确认框内缺少等待导入的提示');
+     waiting=s.$('#dialog [role=status]');
+    }finally{await finish()}
+    const {items}=await readBackup(await makeBackup());
+    assert(items.length===3&&items.some(x=>x.id==='inbox')&&items.some(x=>x.parent==='inbox'&&x.name==='待导入'),'导入时备份改变了文件或目录');
+    assert(s.$('#dialog').open&&s.$(action)&&!s.$(action).disabled,'没有保留恢复确认供导入后重试');
+    assert(waiting&&!waiting.isConnected,'导入结束后仍提示正在导入');
+    if(action==='#mergeRestore'){
+     await s.clicked(action);await until(()=>!s.$('#dialog').open,'导入后无法重试合并');
+     assert((await readBackup(await makeBackup())).items.length===4,'合并重试没有保留原件和副本');
+    }
+   });
+  }
+  for(const selector of ['#documentFile','#pdfFile']){
+   s.frame.remove();s=await mount(true);dbs.push(s.dbName);
+   await test('恢复写入期间忽略迟到的'+(selector==='#pdfFile'?'PDF':'文档')+'选择结果，完成后允许再次导入',async()=>{
+    const {state,withInkDatabase}=await s.win.qaImport('./data.js'),{makeBackup}=await s.win.qaImport('./backup.js');
+    const {externalPdfFixture}=await s.win.qaImport(new URL('large-pdf-fixture.mjs',location.href).href);
+    const file=selector==='#pdfFile'?await externalPdfFixture(1):new s.win.File(['内容'],'新文件.txt');
+    upload(s,'#backupFile',new s.win.File([await makeBackup()],'restore.json'));
+    await s.clicked('#confirmRestore');
+    let release;
+    const hold=withInkDatabase(()=>new Promise(resolve=>{release=resolve}));
+    await until(()=>release,'保存队列未暂停');
+    let incoming;
+    try{
+     s.$('#restoreNow').click();
+     assert(s.$('#restoreNow').disabled,'覆盖恢复未开始');
+     incoming=s.$(selector).onchange({target:{files:[file]}});
+    }finally{release();await hold}
+    await incoming;
+    await until(()=>!s.$('#dialog').open,'覆盖恢复未结束');
+    assert(state.items.length===1&&state.items[0].id==='fixture','迟到的选择结果写入了刚恢复的资料库');
+    upload(s,'#documentFile',new s.win.File(['重试成功'],'重试.txt'));
+    await until(()=>state.items.some(x=>x.name==='重试'),'恢复完成后仍阻止新导入');
+   });
+  }
+  for(const pending of [false,true]){
+   s.frame.remove();s=await mount(true);dbs.push(s.dbName);
+   await test('目标文件夹移至回收站的操作'+(pending?'仍在排队':'已提交')+'，不向失效位置写入文件',async()=>{
+    const {state,item,withInkDatabase}=await s.win.qaImport('./data.js');
+    await enterImportFolder(s);
+    const finish=await pendingTextImport(s);
+    let release,done;
+    try{
+     await s.clicked('[data-nav=all]');await s.clicked('[data-options=inbox]');
+     if(pending){
+      withInkDatabase(()=>new Promise(resolve=>{release=resolve}));
+      await until(()=>release,'保存队列未暂停');
+     }
+     await s.clicked('[data-act=delete]');
+     if(!pending)await until(()=>item('inbox').deleted,'目标文件夹未进入回收站');
+     done=finish();await delay(0);
+    }finally{release?.();await (done||finish())}
+    assert(item('inbox').deleted&&state.items.length===2&&!state.items.some(x=>x.parent==='inbox'),'新文件被写进已删除的文件夹');
+    assert(s.$('#toast').textContent.includes('文件夹'),'用户没有收到目标文件夹失效提示');
+   });
+  }
+  s.frame.remove();s=await mount(false);dbs.push(s.dbName);
+  await test('网页历史返回可以关闭设置，保留书架和文档数据',async()=>{
+   assert(!s.win.history.state?.moxuBack,'根书架没有可返回内容时仍拦截返回');
+   await s.clicked('[data-act=settings]');assert(s.$('#dialog').open,'未打开设置');
+   assert(s.win.history.state?.moxuBack,'网页端缺少单个历史返回哨兵');s.win.history.back();await until(()=>s.frame.contentDocument===s.dom&&!s.$('#dialog').open&&s.$('[data-open=fixture]'),'网页返回没有留在书架');
+   await until(()=>!s.win.history.state?.moxuBack,'关闭设置后根书架仍拦截返回');
+   await s.clicked('[data-act=settings]');await s.clicked('#dialog [data-act=close]');
+   await until(()=>!s.$('#dialog').open&&!s.win.history.state?.moxuBack,'按钮关闭后留下多余历史项');
+   await s.clicked('[data-nav=star]');await s.clicked('[data-act=settings]');
+   s.win.history.back();await until(()=>!s.$('#dialog').open&&s.win.history.state?.moxuBack,'下层收藏视图缺少返回入口');
+   s.win.history.back();await until(()=>s.$('[data-nav=all][aria-current]')&&!s.win.history.state?.moxuBack,'返回根书架后历史项未移除');
+   assert(!s.win.qaErrors.length,s.win.qaErrors.join(' / '));
+  });
+ }catch(e){failed++;const li=document.createElement('li');li.textContent='初始化失败 · '+e.message;listing.append(li)}
+ finally{
+  s?.frame.remove();for(const name of dbs)indexedDB.deleteDatabase(name);
+  q('#summary').textContent='通过 '+passed+' 项，失败 '+failed+' 项';q('#run').disabled=false;
+ }
+};
+</script></html>

@@ -1,0 +1,590 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>墨序笔记 · 界面验收</title>
+<style>
+body{font:15px system-ui,sans-serif;color:#153241;margin:12px}h1{font-size:21px}ol{padding-left:24px}li{padding:3px;white-space:pre-wrap}li[data-result=fail]{color:#ab2439}#host{overflow:hidden;background:#eee;margin:12px 0}iframe{display:block;border:0;transform-origin:0 0}button{padding:6px 12px}#report{font-weight:650}
+</style>
+<h1>墨序笔记界面验收</h1><p>实际页面会在三个独立的临时窗口尺寸下运行。测试笔记仅写入临时数据库。</p>
+<button id="run" type="button">开始界面验收</button> <span role="status" id="report"></span><div id="host"></div><ol id="results"></ol>
+<script type="module">
+const $=s=>document.querySelector(s);
+const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const appBase=new URL(location.pathname.includes('/tests/')?'../dist/':'./',location.href);
+const cases=[['phone',390,844],['tablet',820,1180],['desktop',1280,820]];
+const assert=(condition,message)=>{if(!condition)throw Error(message)};
+async function until(condition,message,ms=6500){
+ const start=performance.now();
+ while(performance.now()-start<ms){const r=await condition();if(r)return r;await delay(45)}
+ throw Error(typeof message==='function'?message():message);
+}
+const box=el=>el.getBoundingClientRect();
+const rectText=r=>[r.x,r.y,r.width,r.height].map(x=>Math.round(x)).join(',');
+function frameBootstrap(dbName,emulateReduced){
+ if(emulateReduced){
+  const actual=window.matchMedia.bind(window);
+  window.matchMedia=query=>{
+   const result=actual(query);
+   if(!/prefers-reduced-motion\s*:\s*reduce/.test(query))return result;
+   return new Proxy(result,{get(target,key){if(key==='matches')return true;const v=Reflect.get(target,key,target);return typeof v==='function'?v.bind(target):v}});
+  };
+ }
+ const open=indexedDB.open.bind(indexedDB);
+ indexedDB.open=(name,...args)=>open(name==='moxu-notebook-local'?dbName:name,...args);
+ for(const name of ['localStorage','sessionStorage']){
+  const storage=Object.create(null);
+  Object.defineProperties(storage,{
+   getItem:{value:k=>Object.hasOwn(storage,k)?storage[k]:null},
+   setItem:{value:(k,v)=>{storage[k]=String(v)}},removeItem:{value:k=>{delete storage[k]}},
+   clear:{value:()=>Object.keys(storage).forEach(k=>delete storage[k])},
+   key:{value:i=>Object.keys(storage)[i]??null},length:{get:()=>Object.keys(storage).length}
+  });
+  Object.defineProperty(window,name,{configurable:true,value:storage});
+ }
+ if(navigator.serviceWorker)navigator.serviceWorker.register=()=>Promise.reject(Error('isolated fixture'));
+ window.uiImport=path=>import(path);
+ window.uiErrors=[];
+ window.addEventListener('error',e=>uiErrors.push(e.message));
+ window.addEventListener('unhandledrejection',e=>uiErrors.push(String(e.reason)));
+}
+async function device(size,w,h){
+ const frame=document.createElement('iframe'),host=$('#host'),dbName='moxu-ui-test-'+crypto.randomUUID();
+ frame.title=w+' × '+h+' '+size;frame.width=w;frame.height=h;
+ const scale=Math.min(1,(document.documentElement.clientWidth-28)/w,Math.max(280,innerHeight*.46)/h);
+ frame.style.transform='scale('+scale+')';host.style.height=Math.ceil(h*scale)+'px';
+ const response=await fetch(new URL('index.html',appBase));assert(response.ok,'无法加载 index.html');
+ const emulateReduced=size==='tablet'&&!matchMedia('(prefers-reduced-motion: reduce)').matches;
+ const boot='<base href="'+appBase.href+'"><script>('+frameBootstrap.toString()+')('+JSON.stringify(dbName)+','+emulateReduced+')<\/script>';
+ frame.srcdoc=(await response.text()).replace('<head>','<head>'+boot);host.replaceChildren(frame);
+ const win=frame.contentWindow;
+ await until(()=>frame.contentDocument?.querySelector('.shelfHeading'),size+' 首页未加载',15000);
+ const dom=frame.contentDocument,q=selector=>dom.querySelector(selector);
+ // Exercise the app's own reduce-motion CSS and JS in the isolated tablet fixture.
+ // CSSOM activation keeps all production declarations intact.
+ let reducedRules=0;
+ function inspect(rules){
+  for(const rule of rules){
+   if(rule.type===win.CSSRule.MEDIA_RULE&&/prefers-reduced-motion\s*:\s*reduce/.test(rule.media.mediaText)){
+    reducedRules++;if(emulateReduced)rule.media.mediaText='all';
+   }
+   if(rule.cssRules)inspect(rule.cssRules);
+  }
+ }
+ for(const sheet of dom.styleSheets){try{inspect(sheet.cssRules)}catch{}}
+
+ const hit=el=>{
+  if(!el)return false;
+  const r=box(el),x=r.left+r.width/2,y=r.top+r.height/2;
+  if(!r.width||!r.height||x<0||y<0||x>=win.innerWidth||y>=win.innerHeight)return false;
+  const target=dom.elementFromPoint(x,y);
+  return Boolean(target&&el.contains(target));
+ };
+ const click=async el=>{
+  assert(el,'入口不存在');
+  for(let parent=el.parentElement;parent?.closest('.editorMorePopover');parent=parent.parentElement){
+   if(parent.scrollHeight<=parent.clientHeight||!/(auto|scroll)/.test(win.getComputedStyle(parent).overflowY))continue;
+   const r=box(el),viewport=box(parent);
+   if(r.bottom>viewport.bottom)parent.scrollTop+=r.bottom-viewport.bottom+3;
+   else if(r.top<viewport.top)parent.scrollTop+=r.top-viewport.top-3;
+  }
+  if(el.closest('.inkDock,.pageGrid'))el.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
+  await until(()=>hit(el),()=>'点击被挡住 '+(el.dataset.act||el.outerHTML.slice(0,80))+' '+rectText(box(el)),1800);
+  el.click();await delay(60);
+ };
+ const stroke=async(x,y,dx=6,dy=4,canvas=q('#wetInk'),whileWriting)=>{
+  assert(dom.elementFromPoint(x,y)===canvas,'落笔位置未命中湿墨画布');
+  const set=canvas.setPointerCapture,release=canvas.releasePointerCapture;
+  canvas.setPointerCapture=()=>{};canvas.releasePointerCapture=()=>{};
+  try{
+   for(const [i,type] of ['pointerdown','pointermove','pointerup'].entries()){
+    canvas.dispatchEvent(new win.PointerEvent(type,{bubbles:true,cancelable:true,pointerId:67,pointerType:'pen',isPrimary:true,
+     clientX:x+i*dx/2,clientY:y+i*dy/2,buttons:i===2?0:1,button:i===1?-1:0,pressure:i===2?0:.65}));
+    if(i===1)whileWriting?.();
+   }
+  }finally{canvas.setPointerCapture=set;canvas.releasePointerCapture=release}
+  await delay(85);
+ };
+ return {win,dom,q,hit,click,stroke,w,h,frame,dbName,emulateReduced,reducedRules,mod:name=>win.uiImport('./'+name+'.js')};
+}
+let success=0,failure=0;
+async function check(size,name,fn){
+ const row=document.createElement('li');$('#results').append(row);row.textContent=size+' · '+name+'…';
+ try{const result=await fn();row.dataset.result='pass';row.textContent='通过 '+size+' · '+name+(result?' · '+result:'');success++;return true}
+ catch(err){row.dataset.result='fail';row.textContent='失败 '+size+' · '+name+' · '+err.message;failure++;return false}
+}
+const near=(v,target,eps=2)=>Math.abs(v-target)<=eps;
+const act=(container,name)=>container?.querySelector('[data-act="'+name+'"]');
+const colorStyles=(win,node)=>win.getComputedStyle(node).backgroundColor;
+async function runSize([size,w,h]){
+ let dev,docA;
+ if(!await check(size,'临时空数据库启动',async()=>{
+  dev=await device(size,w,h);const {win,q}=dev;
+  assert(win.innerWidth===w&&win.innerHeight===h,'实际尺寸 '+win.innerWidth+'×'+win.innerHeight);
+  assert(q('.folioDrawing')&&q('.shelfEmpty')&&!q('[data-file-id]'),'空库未显示空书架');
+  assert(!q('kbd')&&!q('main .status'),'仍有旧底栏或快捷键装饰');return w+' × '+h;
+ }))return;
+ const {dom,win,q,hit,click,stroke}=dev,side=()=>q('.shelfSide');
+ const drawer=()=>q('.shelfUtility [data-act="side"]');
+ try{
+  const closeSettings=async()=>{
+   const dialog=q('#dialog');
+   if(!dialog?.open)return;
+   const close=act(dialog,'close');
+   if(close&&!dialog.inert)await click(close);
+   await until(()=>!dialog.open,'设置仍遮住书架');
+  };
+  const openSettings=async()=>{
+   // The desktop rail can still be entering when its center is not hit-testable.
+   // Its declared state distinguishes that transition from a closed rail.
+   if(side().dataset.open!=='true')await click(drawer());
+   await until(()=>!side().inert&&hit(act(side(),'settings')),()=> '侧栏设置无法命中 '+rectText(box(act(side(),'settings'))));
+   await click(act(side(),'settings'));return until(()=>q('#dialog[open] #dark'),'深色设置未打开');
+  };
+  await check(size,'书架颜色和深色模式',async()=>{
+   const palette=()=>[side(),q('.shelfMain'),q('#app'),dom.body,dom.documentElement].map(x=>colorStyles(win,x));
+   const has=(a,b)=>{const colors=palette();return colors.includes(a)&&colors.includes(b)};
+   try{
+    await until(()=>has('rgb(243, 245, 248)','rgb(255, 255, 255)'),()=> '亮色实际 '+palette().join('/'));
+    let dark=await openSettings();assert(!dark.checked,'空库意外启用了深色');dark.click();
+    await until(()=>dom.documentElement.classList.contains('dark'),'深色模式未激活');
+    await closeSettings();
+    // Read the active bookshelf itself, after dialog.inert/overlay transitions settle.
+    await until(()=>has('rgb(20, 22, 26)','rgb(30, 34, 42)'),()=> '深色实际 '+palette().join('/')+'，背景变量 '+win.getComputedStyle(dom.body).getPropertyValue('--paper'));
+    if(size!=='tablet'){dark=await openSettings();dark.click();await closeSettings()}
+   }finally{
+    await closeSettings();
+    if(size==='phone'&&side().dataset.open==='true'){
+     const veil=dom.elementFromPoint(w-10,h*.55);assert(veil?.matches('.veil'),'遮罩被其它控件覆盖');veil.click();await delay(300);
+    }
+   }
+  });
+  if(size==='phone')await check(size,'移动抽屉遮罩与回到书架',async()=>{
+   assert(!hit(act(side(),'settings')),'窄屏初始仍被侧栏覆盖');await click(drawer());
+   await until(()=>hit(act(side(),'settings')),'抽屉无法命中');
+   const target=dom.elementFromPoint(w-10,h*.55);assert(target?.matches('.veil'),'抽屉右侧没有可点遮罩');
+   target.click();await until(()=>!hit(act(side(),'settings')),'点击遮罩后抽屉仍拦截');
+   drawer().click();await until(()=>side().dataset.open==='true','抽屉未重新展开');
+   const collapse=side().querySelector('button[data-act=side]');assert(collapse,'缺少抽屉内关闭入口');collapse.click();
+   await until(()=>side().dataset.open==='false'&&side().inert&&!hit(act(side(),'settings')),'快速开合后抽屉状态不同步');
+   assert(q('.veil').inert&&q('.veil').dataset.open==='false','已收起的遮罩仍能拦截触控');
+  });
+  if(!await check(size,'真实笔记封面的比例与文字位置',async()=>{
+   const data=await dev.mod('data');
+   const make=(id,name,count)=>({id,name,parent:null,type:'note',created:Date.now(),updated:Date.now(),color:'#668099',coverStyle:'linen',pages:Array.from({length:count},()=>data.paper('blank'))});
+   docA=make('ui-physics','量子物理课堂笔记',5);const docB=make('ui-linear','线性代数',1);
+   data.state.items.push(docA,docB);await data.save([docA,docB]);
+   q('#search').dispatchEvent(new win.Event('input',{bubbles:true}));
+   const card=await until(()=>q('[data-file-id="ui-physics"]'),'测试笔记没有显示');
+   const book=box(card.querySelector('.shelfBook')),title=box(card.querySelector('.shelfName strong')),meta=card.querySelector('.shelfDetails small');
+   assert(book.width>30&&Math.abs(book.width/book.height-.75)<.025,'封面宽高 '+rectText(book));
+   assert(title.top>=book.bottom-2&&box(meta).top>=title.bottom-3&&meta.textContent.includes('5 页'),'封面、名称或页数排列错误');
+   const menu=card.querySelector('.more'),mr=box(menu);
+   assert(mr.right<=book.right+1&&mr.left>book.left+book.width/2&&mr.top>=book.top&&mr.bottom<book.top+book.height/2&&hit(menu),'封面操作菜单位置或点击错误');
+   return rectText(book);
+  }))return;
+  if(!await check(size,'舞台和真实落笔层占满视口',async()=>{
+   await click(q('[data-open="ui-physics"]'));await until(()=>q('#wetInk')?.onpointerdown,'编辑器未绑定输入');await delay(300);
+   for(const el of [q('#splitPrimary .stage'),q('#ink'),q('#wetInk')]){
+    const b=box(el);assert(near(b.left,0)&&near(b.top,0)&&near(b.width,w)&&near(b.height,h),'未占满 '+el.tagName+' '+rectText(b));
+   }
+   for(const [x,y] of [[.19,.41],[.55,.5],[.83,.71]])assert(dom.elementFromPoint(w*x,h*y)===q('#wetInk'),'画布空白位置被遮挡 '+x+'/'+y);
+   return rectText(box(q('#wetInk')));
+  }))return;
+  const primary=q('#splitPrimary'),dock=()=>primary.querySelector('.inkDock'),pane=()=>q('#ink-parameter-panel:not([inert]):not([data-motion-state=closing])');
+  const fire=(target,type,id,x,y,kind='touch',width=8,detail=0)=>{
+   const down=type==='pointerdown'||type==='pointermove';
+   target.dispatchEvent(new win.PointerEvent(type,{bubbles:true,cancelable:true,pointerType:kind,pointerId:id,isPrimary:id!==92,
+    clientX:x,clientY:y,width,height:width,detail,pressure:down?.6:0,buttons:down?1:0,button:type==='pointermove'?-1:0}));
+  };
+  const closePanel=async()=>{if(pane())await click(pane().querySelector('[data-param-close]'))};
+  const openParams=async name=>{
+   const button=act(dock(),name);await click(button);
+   if(!pane())await click(act(dock(),name));
+   return until(pane,'没有参数浮层 '+name);
+  };
+  await check(size,'悬浮工具栏、按钮尺寸与遮挡',async()=>{
+   const bars=[primary.querySelector('.dockLeft'),dock(),primary.querySelector('.dockRight')];
+   const strip=primary.querySelector('.editorTopline'),rects=bars.map(el=>box(el)),row=box(strip);
+   if(w<=680){
+    assert(rects[1].top>=rects[0].bottom-1&&near(rects[0].top,rects[2].top,2),'窄屏工具栏未分为两行');
+    assert(box(primary.querySelector('.docTitleButton')).width>=120,'文档标题过窄');
+   }else assert(bars.every(el=>el.parentElement===strip)&&rects.every(r=>near(r.top+r.height/2,row.top+row.height/2,2)),'导航和书写工具未处于同一行');
+   assert(act(dock(),'penOnly')&&act(dock(),'mask')&&!act(dock(),'laser'),'笔锁或遮盖入口异常');
+   if(w<500)assert(dock().scrollWidth>dock().clientWidth,'窄屏书写工具不能横向滚动');
+   const theme=dom.documentElement.classList.contains('dark')?'rgba(32, 36, 44, 0.95)':'rgba(255, 255, 255, 0.95)';
+   assert(win.getComputedStyle(strip).backdropFilter==='none'&&colorStyles(win,strip)===theme,'工具栏表面颜色或滤镜错误');
+   rects.forEach(r=>assert(r.left>=-1&&r.top>=0&&r.right<=w+1&&r.bottom<=h/2,'浮动工具栏越界 '+rectText(r)));
+   for(let i=0;i<rects.length;i++)for(let j=i+1;j<rects.length;j++){
+    const a=rects[i],b=rects[j],intersection=Math.max(0,Math.min(a.right,b.right)-Math.max(a.left,b.left))*Math.max(0,Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top));
+    assert(intersection<=4,'停靠区相互覆盖 '+i+' / '+j+' 交叠 '+Math.round(intersection)+' px²');
+   }
+   const button=act(dock(),'pens');button.scrollIntoView({inline:'nearest',block:'nearest'});await delay(100);assert(hit(button),'钢笔按钮被覆盖');
+   const b=box(button);assert(b.width>=48&&b.height>=48,'钢笔按钮 '+b.width+'×'+b.height);
+   assert(hit(act(bars[2],w<=680?'editorMore':'focusMode')),'专注按钮不可点');
+   return rects.map(rectText).join(' / ');
+  });
+  if(size==='phone'){
+   const ed=await dev.mod('editor'),page=docA.pages[0],wet=q('#wetInk'),capture=wet.setPointerCapture;
+   // Synthetic pointer events cannot acquire native pointer capture.
+   wet.setPointerCapture=()=>{};
+   const touchTool=(name,id,width=8,whileHeld,detail=1)=>{
+    const b=act(dock(),name),r=box(b);assert(hit(b)&&!b.disabled,'工具无法点击 '+name);
+    const emit=(type,diameter=1)=>fire(b,type,id,r.left+r.width/2,r.top+r.height/2,'touch',diameter,type==='click'?detail:0);
+    emit('pointerdown',width);whileHeld?.(emit);emit('pointerup');emit('click');
+    if(detail===2){
+     // Chromium also emits a MouseEvent without pointerType after two quick touches.
+     const e=new win.MouseEvent('dblclick',{bubbles:true,cancelable:true,detail});
+     Object.defineProperty(e,'sourceCapabilities',{value:{firesTouchEvents:true}});b.dispatchEvent(e);
+    }
+   };
+   try{
+    await check(size,'待放置文字时双指缩放、取消和拖动不写入，轻点仅放置一次',async()=>{
+     const count=page.strokes.length,zoom=()=>q('#ink').getContext('2d').getTransform().a,original=zoom();
+     await click(act(dock(),'insert'));await click(act(q('#dialog'),'insert-choice-text'));
+     q('#input').value='放置验收';q('#objForm').requestSubmit();await until(()=>!q('#dialog').open,'仍在编辑文字');
+     fire(wet,'pointerdown',91,120,300);fire(wet,'pointerdown',92,235,320);fire(wet,'pointermove',92,288,320);
+     fire(wet,'pointerup',92,288,320);fire(wet,'pointerup',91,120,300);
+     assert(page.strokes.length===count,'双指缩放写入了文字');
+     await until(()=>zoom()>original,'双指未缩放');
+     fire(wet,'pointerdown',93,140,300);fire(wet,'pointercancel',93,140,300);
+     fire(wet,'pointerdown',94,150,315);fire(wet,'pointermove',94,215,365);fire(wet,'pointerup',94,150,315);
+     fire(wet,'pointerdown',95,140,300);assert(page.strokes.length===count,'取消、拖动或按下时提前写入');
+     fire(wet,'pointerup',95,141,301);
+     assert(page.strokes.length===count+1&&page.strokes.at(-1).text==='放置验收','轻点未放置刚才的文字');
+    });
+    await ed.editorAction('fit');await ed.editorAction('tool-pen');dock().scrollLeft=0;await delay(100);
+    await check(size,'笔尖接触期间误碰橡皮不丢笔，抬笔后立即可切换',async()=>{
+     const count=page.strokes.length;
+     fire(wet,'pointerdown',96,110,270,'pen');fire(wet,'pointermove',96,165,290,'pen');
+     touchTool('eraser',97);touchTool('eraser',104,8,null,2);fire(wet,'pointerup',96,221,315,'pen');
+     assert(page.strokes.length===count+1&&page.strokes.at(-1).tool==='pen'&&page.strokes.at(-1).points.length>=3,'工具栏误触丢失在途笔迹');
+     assert(act(dock(),'pens').getAttribute('aria-pressed')==='true','书写中切换了工具');
+     touchTool('eraser',98,8,null,2);
+     assert(act(dock(),'eraser').getAttribute('aria-pressed')==='true'&&!pane(),'抬笔后第一次轻点未正常切换工具');
+    });
+    await closePanel();
+    await ed.editorAction('tool-pen');
+    await check(size,'手指先碰工具栏，落笔后才松手也不会打断书写',async()=>{
+     const count=page.strokes.length;
+     touchTool('marker',101,8,()=>{
+      fire(wet,'pointerdown',102,100,265,'pen');fire(wet,'pointermove',102,170,289,'pen');
+     });
+     fire(wet,'pointerup',102,204,310,'pen');
+     assert(page.strokes.length===count+1&&page.strokes.at(-1).tool==='pen'&&!pane(),'先碰工具栏仍打断了书写');
+    });
+    await ed.editorAction('tool-pen');
+    await check(size,'大面积接触不会误撤销，正常手指仍能撤销',async()=>{
+     await stroke(115,345,45,10);const last=page.strokes.at(-1);
+     touchTool('undo',99,48);assert(page.strokes.at(-1)===last,'手掌碰到工具栏撤销了上一笔');
+     touchTool('undo',103,8,emit=>emit('pointermove',48));assert(page.strokes.at(-1)===last,'接触面扩大后仍误撤销');
+     touchTool('undo',100,20);assert(!page.strokes.includes(last),'正常触摸无法撤销');
+    });
+    for(const width of [48,8])await check(size,'先按撤销、写完一笔再松手不误撤销（'+width+' px）',async()=>{
+     const count=page.strokes.length;
+     touchTool('undo',105,width,()=>{
+      fire(wet,'pointerdown',106,115,370,'pen');fire(wet,'pointermove',106,160,390,'pen');fire(wet,'pointerup',106,205,401,'pen');
+      assert(page.strokes.length===count+1,'笔尖抬起未提交笔迹');
+     });
+     assert(page.strokes.length===count+1,'手掌松开时误撤销了刚完成的一笔');
+     touchTool('undo',107);assert(page.strokes.length===count,'正常轻点撤销被拦截');
+    });
+    await check(size,'首行笔迹的套索操作不会被两行工具栏拦截',async()=>{
+     const top=box(primary.querySelector('.editorTopline')).bottom+19;
+     await stroke(66,top,59,10);await click(act(dock(),'lasso'));await stroke(100,top+5,0,0);
+     const controls=primary.querySelector('.selectionControls:not([hidden])');
+     assert(controls,'没有选中首行笔迹');
+     for(const b of controls.querySelectorAll('button'))assert(hit(b),b.getAttribute('aria-label')+' 被工具栏遮住');
+    });
+   }finally{wet.setPointerCapture=capture;await ed.editorAction('tool-pen')}
+  }
+  await check(size,'常用色切换后写入笔迹',async()=>{
+   const colors=[...dock().querySelectorAll('[data-act^="inkColor-"]')];assert(colors.length>=3&&colors.length<=4,'色板有 '+colors.length+' 个颜色');
+   await click(colors[1]);const activeColor=act(dock(),colors[1].dataset.act);assert(activeColor.getAttribute('aria-pressed')==='true'||activeColor.classList.contains('active')||activeColor.classList.contains('sel'),'色块没有选中状态');
+   const before=docA.pages[0].strokes.length;await stroke(w*.5,h*.47);
+   const saved=docA.pages[0].strokes.at(-1);assert(docA.pages[0].strokes.length===before+1&&saved.color,'新笔迹没有落盘');
+   const hint=activeColor.style.getPropertyValue('--swatch').trim()||activeColor.dataset.color;
+   if(hint)assert(saved.color.toLowerCase()===hint.toLowerCase(),'笔迹颜色 '+saved.color+' / '+hint);
+   return saved.color;
+  });
+  await check(size,'笔宽、透明度实时预览与点空白收起',async()=>{
+   const p=await openParams('pens'),range=p.querySelector('[name=width]'),opacity=p.querySelector('[name=opacity]'),sample=p.querySelector('.inkParamSample');
+   assert(range&&opacity&&sample,'缺少宽度、透明度或圆形预览');
+   const b=box(p);assert(b.left>=0&&b.top>=0&&b.right<=w+1&&b.bottom<=h+1,'画笔浮层越界 '+rectText(b));
+   const set=(input,value)=>{input.value=value;input.dispatchEvent(new win.Event('input',{bubbles:true}))};
+   set(range,3);await until(()=>near(box(sample).width,3,.5),'小笔径预览与参数不符');
+   set(range,14);await until(()=>near(box(sample).width,14,.5)&&p.querySelector('[data-width-label]').textContent.includes('14'),()=> '笔径预览实际 '+box(sample).width+' px，标签 '+p.querySelector('[data-width-label]').textContent);
+   set(opacity,65);await until(()=>near(Number(win.getComputedStyle(sample).opacity),.65,.015),'不透明度预览未更新');
+   const x=Math.round(w*.82),y=Math.round(h*.82),target=dom.elementFromPoint(x,y);
+   const before=docA.pages[0].strokes.length;
+   assert(!p.contains(target),'找不到浮层外点击位置');
+   for(const t of ['pointerdown','pointerup','click'])target.dispatchEvent(new win.PointerEvent(t,{bubbles:true,cancelable:true,clientX:x,clientY:y,pointerType:'touch',pointerId:89,buttons:t==='pointerdown'?1:0}));
+   await until(()=>!pane(),'点空白后仍显示笔参数');assert(docA.pages[0].strokes.length===before,'关闭浮层在页面留下了一笔');
+   await stroke(w*.5,h*.5);
+   const saved=docA.pages[0].strokes.at(-1);assert(near(saved.w,14,.11)&&near(saved.alpha,.65,.011),'下一笔宽度/透明度 '+saved.w+' / '+saved.alpha);
+   return '3 → 14 px';
+  });
+  await check(size,'橡皮参数与 Escape',async()=>{
+   await closePanel();const p=await openParams('eraser');assert(p.dataset.inkParams==='eraser','弹出的不是橡皮参数');
+   const slider=p.querySelector('[name=width]');slider.value=18;slider.dispatchEvent(new win.Event('input',{bubbles:true}));await delay(160);
+   assert(p.querySelector('[data-width-label]').textContent.includes('18')&&box(p.querySelector('.inkParamSample')).width>10,'橡皮大小没有更新');
+   p.dispatchEvent(new win.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await until(()=>!pane(),'Escape 未关闭橡皮浮层');
+  });
+  await check(size,'右下页码能打开页面导航',async()=>{
+   await closePanel();const badge=act(primary.querySelector('.pageChip'),'pageNavigator'),r=box(badge);
+   assert(r.left>w*.52&&r.top>h*.72&&/1\s*\/\s*5/.test(badge.textContent),'页码位置或内容 '+rectText(r)+' '+badge.textContent);
+   await click(badge);await until(()=>q('#dialog').open&&q('[data-page-index="1"]'),'缺少第二页缩略图');
+   await click(q('#dialog [data-browse-page="1"]'));
+   const indicator=()=>act(primary.querySelector('.pageChip'),'pageNavigator');
+   await until(()=>!q('#dialog').open&&/2\s*\/\s*5/.test(indicator()?.textContent)&&docA.lastPage===1,'点缩略图未定位到第 2 页');
+   await delay(320);await click(indicator());await click(q('#dialog [data-browse-page="0"]'));
+   await until(()=>!q('#dialog').open&&/1\s*\/\s*5/.test(indicator()?.textContent)&&docA.lastPage===0,'未能返回第 1 页');
+   await delay(320);return '1 → 2 → 1';
+  });
+  await check(size,'专注模式真实落笔，角落恢复',async()=>{
+   if(act(dock(),'pens').getAttribute('aria-pressed')!=='true')await click(act(dock(),'pens'));
+   await closePanel();
+   if(w<=680){
+    await click(act(primary,'editorMore'));
+    await click(q('[data-menu-open=compact]'));await click(q('[data-menu-action=focusMode]'));
+   }else await click(act(primary.querySelector('.dockRight'),'focusMode'));
+   await until(()=>q('.editorShell[data-zen]'),'专注状态未进入');await delay(250);
+   assert(!hit(act(dock(),'pens'))&&!hit(act(primary.querySelector('.pageChip'),'pageNavigator')),'专注模式仍拦截笔尖');
+   // A user-activated run may enter native fullscreen, resizing this iframe.
+   // Aim at the centered sheet in the live viewport, then require the original size back.
+   const before=docA.pages[0].strokes.length,canvas=box(q('#wetInk'));
+   await stroke(canvas.left+canvas.width/2,canvas.top+Math.min(h,canvas.height)*.45);
+   const added=docA.pages[0].strokes.at(-1);
+   assert(docA.pages[0].strokes.length===before+1&&added?.points?.length>=2&&added.id,'专注模式未提交实际笔迹');
+   assert(q('.editorShell[data-zen]'),'书写后意外退出专注模式');
+   const restore=q('.focusRestore[data-act=restoreTools]');assert(hit(restore),'恢复按钮不可点');await click(restore);
+   await until(()=>!dom.fullscreenElement&&win.innerWidth===w&&win.innerHeight===h&&!q('.editorShell[data-zen]')&&hit(act(primary.querySelector('.dockRight'),'editorMore')),'恢复后视口尺寸或工具栏异常');
+  });
+  const menu=()=>q('#editor-more-popover');
+  const trigger=()=>act(primary.querySelector('.dockRight'),'editorMore');
+  const pressed=el=>['aria-pressed','aria-checked','aria-selected'].some(name=>el?.getAttribute(name)==='true');
+  const liveInk=()=>docA.pages.reduce((sum,page)=>sum+page.strokes.filter(s=>!s.deleted).length,0);
+  const key=async name=>{(dom.activeElement||dom.body).dispatchEvent(new win.KeyboardEvent('keydown',{key:name,bubbles:true,cancelable:true}));await delay(70)};
+  const level=target=>until(()=>menu()?.dataset.menuLevel===target&&menu(),'菜单未切换到 '+target);
+  async function rootMenu(){
+   if(pane())await closePanel();
+   if(menu()){
+    for(let i=0;i<4&&menu()&&menu().dataset.menuLevel!=='root';i++)await click(menu().querySelector('[data-menu-back]'));
+   }else await click(trigger());
+   return level('root');
+  }
+  function assertAnchor(button,popup){
+   const a=box(button),p=box(popup);
+   assert(p.width>=225&&p.width<=260&&p.left>=7&&p.right<=w-7,'菜单宽度或边缘 '+rectText(p));
+   assert(Math.abs(p.right-a.right)<19&&p.top>=a.bottom-1&&p.top-a.bottom<=22&&p.bottom<=h-6,'菜单脱离省略号 '+rectText(a)+' / '+rectText(p));
+  }
+  async function outside(){
+   const before=liveInk(),x=w*.48,y=h*.83,target=dom.elementFromPoint(x,y);
+   assert(!menu()?.contains(target)&&!pane()?.contains(target),'验收点落在弹层内');
+   for(const type of ['pointerdown','pointerup','click']){
+    target.dispatchEvent(new win.PointerEvent(type,{bubbles:true,cancelable:true,clientX:x,clientY:y,pointerType:'pen',isPrimary:true,pointerId:97,buttons:type==='pointerdown'?1:0,pressure:.55}));
+   }
+   await until(()=>!menu()&&!pane(),'点画布未关闭浮层');assert(liveInk()===before,'收起浮层在画布上多写了一笔');
+  }
+  async function readLocal(store,id){
+   const db=await new Promise((resolve,reject)=>{const r=indexedDB.open(dev.dbName);r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)});
+   try{return await new Promise((resolve,reject)=>{const r=db.transaction(store).objectStore(store).get(id);r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)})}
+   finally{db.close()}
+  }
+  await check(size,'更多的六项顺序、锚点及同卡返回',async()=>{
+   const root=await rootMenu();await delay(240);
+   const rows=[...root.querySelectorAll('.moreRow')],expected=['导出 PDF','文档分屏','搜索笔记','复习遮盖','扩展工具','页面与视图设置',...(w<=680?['书写与文档工具']:[])];
+   const labels=rows.map(el=>el.textContent.replace(/\s+/g,' ').trim());assert(JSON.stringify(labels)===JSON.stringify(expected),'主菜单项目 '+labels.join(' / '));
+   assert(root.querySelector('[data-menu-toggle=review]')?.getAttribute('role')==='switch','复习遮盖未使用开关语义');
+   assert(!q('#dialog').open&&root.getAttribute('aria-modal')!=='true','更多仍占用全屏对话框');
+   assertAnchor(trigger(),root);const before=rectText(box(root));
+   await click(root.querySelector('[data-menu-open=extensions]'));await level('extensions');
+   assert(root===menu()&&dom.querySelectorAll('#editor-more-popover').length===1&&!q('#dialog').open,'扩展工具替换了整张浮动卡片');
+   assert(!root.querySelector('[data-menu-action=laser]')&&root.querySelector('[data-menu-action=magnify]'),'扩展工具内容有误');
+   await key('Escape');await level('root');await click(root.querySelector('[data-menu-open=view]'));await level('view');
+   assert(root===menu()&&dom.querySelectorAll('#editor-more-popover').length===1&&!q('#dialog').open,'视图设置重新弹出一张卡片');
+   await click(root.querySelector('[data-menu-back]'));await level('root');await key('Escape');await until(()=>!menu(),'根菜单没有关闭');
+   assert(dom.activeElement===trigger(),'Escape 后焦点未返回省略号');return before;
+  });
+  await check(size,'复习开关、外点关闭与恢复书写',async()=>{
+   await rootMenu();let toggle=menu().querySelector('[data-menu-toggle=review]');
+   assert(!pressed(toggle),'初始复习模式应关闭');await click(toggle);await until(()=>pressed(menu()?.querySelector('[data-menu-toggle=review]')),'复习状态未开启');
+   await outside();let count=liveInk();await stroke(w*.48,h*.58);assert(liveInk()===count,'揭示模式下仍新增笔迹');
+   await rootMenu();toggle=menu().querySelector('[data-menu-toggle=review]');assert(pressed(toggle),'重开菜单时丢失复习状态');
+   await click(toggle);await until(()=>!pressed(menu()?.querySelector('[data-menu-toggle=review]')),'复习状态未关闭');await outside();
+   await stroke(w*.52,h*.53);assert(liveInk()===count+1,'退出复习后没有恢复原笔具');
+  });
+  await check(size,'搜索和导出进入原有功能',async()=>{
+   await rootMenu();await click(menu().querySelector('[data-menu-action=noteSearch]'));
+   await until(()=>!menu()&&q('#noteQuery')&&primary.querySelector('.noteSearchPane')?.hidden===false,'菜单未打开搜索');
+   const closeSearch=act(primary.querySelector('.noteSearchPane'),'noteSearch');await click(closeSearch);
+   await rootMenu();await click(menu().querySelector('[data-menu-action=exportPdf]'));
+   await until(()=>!menu()&&q('#dialog').open&&q('#dialog').textContent.includes('PDF'),'没有进入 PDF 导出选择');await click(act(q('#dialog'),'close'));
+  });
+  await check(size,'手形拖动、工具栏笔锁和遮盖书写',async()=>{
+   const hand=act(dock(),'hand');assert(hand,'工具栏缺少手形入口');await click(hand);assert(pressed(act(dock(),'hand')),'手形未选中');
+   const count=liveInk();await stroke(w*.48,h*.64,-20,-48);
+   assert(liveInk()===count,'平移时产生了笔迹');
+   const lock=()=>act(dock(),'penOnly'),was=pressed(lock());await click(lock());
+   await until(()=>pressed(lock())!==was,'笔锁没有切换');await click(lock());await until(()=>pressed(lock())===was,'笔锁没有还原');
+   await click(act(dock(),'mask'));assert(pressed(act(dock(),'mask')),'遮盖工具未激活');
+   await stroke(w*.4,h*.49,42,31);assert(docA.pages.some(p=>p.strokes.some(s=>s.tool==='mask'&&s.width>0&&s.height>0)),'没有创建矩形遮盖');
+   await click(act(dock(),'pens'));
+  });
+  await check(size,'五项视图设置、锁定与边距以及双页跨组导航',async()=>{
+   const get=(group,value)=>menu()?.querySelector('[data-menu-group="'+group+'"][data-menu-choice="'+value+'"]');
+   const choose=async(group,value)=>{
+    await click(await until(()=>get(group,value),group+' 缺少 '+value));
+    await until(()=>menu()?.dataset.menuLevel==='view'&&pressed(get(group,value)),'分段选择未保留在原菜单 '+group+'/'+value);
+   };
+   const openView=async()=>{await rootMenu();await click(menu().querySelector('[data-menu-open=view]'));await level('view')};
+   await openView();
+   const controls=menu().querySelectorAll('.moreBody > .moreControl,.moreBody > .moreRow');
+   assert(controls.length===5&&get('pages','1')&&get('pages','2')&&get('direction','vertical')&&get('direction','horizontal'),'视图面板项目有误');
+   assert(!get('pages','4')&&!menu().querySelector('[data-menu-group=layout],[data-menu-toggle=reading]'),'视图面板仍有旧选项');
+   const pen=()=>menu().querySelector('[data-menu-toggle=penOnly]'),was=pressed(pen());await click(pen());await until(()=>pressed(pen())!==was&&pressed(act(dock(),'penOnly'))!==was,'工具栏和菜单笔锁状态不同');await click(pen());
+   const lock=()=>menu().querySelector('[data-menu-toggle=canvasLock]');await click(lock());
+   await until(async()=>pressed(lock())&&(await readLocal('files',docA.id))?.canvasPositionLocked===true,'位置锁未保存在当前文档');
+   const ctx=q('#ink').getContext('2d'),originalScale=ctx.getTransform().a;
+   const wheel=delta=>q('#wetInk').dispatchEvent(new win.WheelEvent('wheel',{cancelable:true,ctrlKey:true,deltaY:delta,clientX:w*.5,clientY:h*.5}));
+   wheel(-46);await delay(110);assert(near(ctx.getTransform().a,originalScale,.00001),'位置锁允许滚轮缩放');
+   await click(lock());await until(()=>!pressed(lock()),'未能解除画布锁');wheel(-46);await until(()=>ctx.getTransform().a>originalScale,'解锁后无法缩放');
+   const page=docA.pages[docA.lastPage||0],width=page.w,coords=JSON.stringify(page.strokes.map(s=>s.points||[s.x,s.y]));
+   await click(menu().querySelector('[data-menu-action=expandMargins]'));const form=await until(()=>q('#expandMarginForm'),'未打开边距设置');
+   form.querySelector('input').value='20';await click(form.querySelector('button'));
+   await until(()=>!q('#dialog').open&&near(page.w,width*1.2,.01)&&near(page.paperMargin,width*.2,.01),'边距没有按原宽度增加 20%');
+   assert(coords===JSON.stringify(page.strokes.map(s=>s.points||[s.x,s.y])),'扩展边距后内容坐标改变');
+   await openView();await choose('direction','horizontal');await choose('pages','2');
+   await until(()=>q('.pageGridView[data-layout=spread]')?.querySelectorAll('.browsePage').length===2,'双页水平布局未生效');
+   await until(async()=>{const saved=await readLocal('files',docA.id);return saved?.pagesPerView===2&&saved.pageMode==='horizontal'},'IndexedDB 没有持久化双页与方向');
+   await click(menu().querySelector('[data-menu-back]'));await level('root');await key('Escape');await until(()=>!menu(),'视图菜单未关闭');
+   const badge=()=>act(primary.querySelector('.pageChip'),'pageNavigator');
+   assert(/1[–—-]2\s*\/\s*5/.test(badge().textContent),'没有显示当前双页范围 '+badge().textContent);
+   await click(badge());await click(await until(()=>q('#dialog [data-browse-page="4"]'),'无第 5 页入口'));
+   await until(()=>docA.lastPage===4&&/5\s*\/\s*5/.test(badge()?.textContent),'没有跳到最后一组');
+   await openView();await choose('pages','1');await choose('direction','vertical');
+   await click(menu().querySelector('[data-menu-back]'));await level('root');await key('Escape');await until(()=>!menu(),'恢复单页后未关闭菜单');
+   await click(badge());await click(await until(()=>q('#dialog [data-browse-page="0"]'),'无首页入口'));await until(()=>docA.lastPage===0,'未回到首页');return '扩边 20% → 双页 → 第 5 页 → 首页';
+  });
+  if(win.matchMedia('(prefers-reduced-motion: reduce)').matches){
+   await check(size,'降低动态效果下无弹层过渡与持续拦截',async()=>{
+    assert(dev.reducedRules>0,'缺少减少动效的样式');
+    const moving=panel=>panel.getAnimations({subtree:true}).filter(a=>a.playState==='running'&&a.effect?.getTiming().duration>=1);
+    const describe=list=>list.map(a=>(a.transitionProperty||a.animationName||a.effect?.target?.className)+' '+a.effect?.getTiming().duration+'ms').join(' / ');
+    trigger().click();const p=menu();assert(p,'没有打开减少动效菜单');
+    let active=moving(p);assert(!active.length,'减少动效后仍有入场动画 '+describe(active));
+    p.querySelector('[data-menu-open=view]').click();active=moving(p);assert(!active.length,'减少动效后子级仍在滑动 '+describe(active));
+    await key('Escape');await key('Escape');assert(!menu()&&!p.isConnected,'减少动效未在收起时移除弹层');
+    return dev.emulateReduced?'独立平板窗口模拟系统偏好':'当前浏览器系统偏好';
+   });
+  }
+  if(size==='desktop'){
+   const page=docA.pages[0],dlg=()=>q('#dialog'),dismiss=async()=>{if(dlg().open){const b=act(dlg(),'close');b.scrollIntoView({block:'nearest'});await click(b)}await until(()=>!dlg().open,'对话框未关闭')};
+   const field=(input,value)=>{input.value=value;input.dispatchEvent(new win.Event('input',{bubbles:true}))};
+   const submit=async form=>{const b=form.querySelector('.primary');b.scrollIntoView({block:'nearest'});await click(b)};
+   const objects=page.strokes,customName='实验记录',tex='x^2+1',changedTex='x^3+2';
+   let layer,formula;
+   const points={formula:[w*.37,h*.37],graph:[w*.70,h*.58],circuit:[w*.32,h*.72]};
+   function pixels([x,y]){
+    const c=q('#ink'),dpr=c.width/c.clientWidth,ctx=c.getContext('2d');
+    return ctx.getImageData(Math.round(x*dpr)-10,Math.round(y*dpr)-10,50,50).data;
+   }
+   async function insert(kind,configure){
+    await click(act(dock(),'insert'));await click(act(dlg(),'insert-choice-'+kind));
+    const form=await until(()=>q('#objForm'),'缺少对象编辑器 '+kind);await configure(form);await submit(form);
+    await until(()=>!dlg().open,()=>kind+' 未进入放置状态 '+(q('#formError')?.textContent||form.querySelector(':invalid')?.validationMessage||''));
+    const xy=points[kind],before=pixels(xy),count=objects.length;
+    await stroke(...xy,0,0);await until(()=>objects.length===count+1&&objects.at(-1).tool===kind,'画布未提交 '+kind);
+    const obj=objects.at(-1);assert(obj.layer===layer,'插入对象层错误 '+kind);
+    await until(()=>pixels(xy).some((v,i)=>Math.abs(v-before[i])>15),'干墨画布未显示 '+kind);
+    return obj;
+   }
+   await check(size,'新建图层并插入可编辑公式',async()=>{
+    await click(act(dock(),'pageLayers'));field(q('#newLayerName'),customName);await submit(q('.newLayerForm'));
+    await until(()=>page.customLayers?.some(l=>l.name===customName),'图层没有创建');layer=page.activeLayer;
+    assert(layer&&q('#activeLayer').value===layer,'新建图层未成为书写层');await dismiss();
+    formula=await insert('formula',form=>{field(form.querySelector('#input'),tex);assert(form.querySelector('#mathPreview .katex'),'公式没有排版预览')});
+    assert(formula.tex===tex&&formula.src.startsWith('data:image/png')&&formula.width>0,'公式数据不完整');
+    await stroke(points.formula[0]+7,points.formula[1]+7,0,0);
+    const selection=await until(()=>q('.selectionControls:not([hidden]) [data-act=selection]'),'套索没有选中公式');await click(selection);
+    await click(act(dlg(),'editSel'));const form=q('#objForm');assert(form.querySelector('#input').value===tex,'套索没有打开原公式');
+    field(form.querySelector('#input'),changedTex);await submit(form);await until(()=>!dlg().open&&objects.some(s=>s.id===formula.id&&s.tex===changedTex),'公式未以原 ID 保存');
+   });
+   await check(size,'函数图像和旋转电路元件实际落纸',async()=>{
+    if(dlg().open)await dismiss();
+    const graph=await insert('graph',form=>{field(form.querySelector('#input'),'sin(x)\ncos(x)');assert(form.querySelectorAll('.graphLegend span').length===2,'函数预览没有显示双曲线')});
+    assert(graph.expressions.length===2&&graph.range.length===4,'函数配置丢失');
+    const circuit=await insert('circuit',form=>{const angle=form.querySelector('#angle');angle.value='90';angle.dispatchEvent(new win.Event('change',{bubbles:true}));assert(form.querySelector('[data-kind=and][aria-pressed=true]'),'元件预览错误')});
+    assert(circuit.kind==='and'&&circuit.angle===90&&circuit.objectId,'元件方向或连接标识丢失');
+   });
+   await check(size,'图形工具与目录书签编辑',async()=>{
+    if(dlg().open)await dismiss();
+    const shape=()=>act(dock(),'shapes');await click(shape());if(!dlg().open)await click(shape());
+    await click(act(dlg(),'tool-doubleArrow'));await until(()=>!dlg().open,'没有回到图形绘制');await stroke(w*.49,h*.76,66,32);
+    assert(objects.at(-1).tool==='doubleArrow'&&objects.at(-1).layer===layer&&objects.at(-1).points.length>=2,'双向箭头没有绘制在当前图层');
+    await rootMenu();await click(menu().querySelector('[data-menu-open=extensions]'));await level('extensions');
+    await click(menu().querySelector('[data-menu-open=document]'));await level('document');
+    await click(menu().querySelector('[data-menu-action=outline]'));await click(act(dlg(),'bookmark'));
+    const form=q('#outlineEditor');field(form.querySelector('#chapterTitle'),'积分');field(form.querySelector('#bookmarkTitle'),'例题甲');await submit(form);
+    await until(()=>q('.outlineRow')&&dlg().textContent.includes('例题甲')&&dlg().textContent.includes('积分'),'目录未显示新条目');
+    assert(page.chapter==='积分'&&page.bookmark==='例题甲','页面目录元数据未保存');await dismiss();
+   });
+  }
+  if(size==='desktop')await check(size,'双文档分屏使用共享工具栏',async()=>{
+   await rootMenu();await click(menu().querySelector('[data-menu-action=split]'));
+   await until(()=>q('#dialog').open&&act(q('#dialog'),'ref-ui-linear'),'未打开分屏选择器');
+   await click(act(q('#dialog'),'ref-ui-linear'));
+   await until(()=>q('.editorShell.isSplit')&&q('.secondaryEditor .stage'),'分屏未完成');await delay(250);
+   const a=box(q('.primaryEditor .stage')),b=box(q('.secondaryEditor .stage'));
+   assert(a.width>w*.22&&b.width>w*.22&&a.right<=b.left+2&&near(a.height,h)&&near(b.height,h),'分屏区域尺寸 '+rectText(a)+' / '+rectText(b));
+   const shared=q('.sharedEditor');assert(hit(act(shared,'focusMode')),'共享工具栏无法命中');
+   await click(act(shared,'editorMore'));const sharedMenu=await until(menu,'共享更多菜单未显示');
+   assertAnchor(act(shared,'editorMore'),sharedMenu);
+   await click(sharedMenu.querySelector('[data-menu-open=view]'));await level('view');
+   await click(sharedMenu.querySelector('[data-menu-back]'));await level('root');await key('Escape');
+   await until(()=>!menu(),'共享浮层未关闭');
+   for(const r of [a,b])assert(dom.elementFromPoint(r.x+r.width*.5,r.y+r.height*.65)?.matches('canvas[id^=wetInk]'),'分屏画布被挡住');
+  });
+  if(size==='desktop'&&q('.editorShell.isSplit')){
+   const left=q('#wetInk'),right=q('#wetInkSide'),shared=q('.sharedEditor'),divider=q('.splitResize');
+   const a=box(left),b=box(right),x=a.left+a.width*.5,y=a.top+a.height*.65,rx=b.left+b.width*.5;
+   await check(size,'书写时手掌碰到另一侧，撤销仍只作用于正在书写的文档',async()=>{
+    const data=await dev.mod('data'),rightPage=data.item('ui-linear').pages[0],before=liveInk();
+    await stroke(rx,y,24,12,right);const rightInk=rightPage.strokes.at(-1);assert(rightInk,'副文档未写入笔迹');
+    await stroke(x,y,24,12,left,()=>{
+     for(const type of ['pointerdown','pointerup','click'])fire(right,type,111,rx,y,'touch',type==='pointerdown'?48:1);
+    });
+    assert(liveInk()===before+1,'主文档未写入笔迹');
+    await click(act(shared,'undo'));
+    assert(rightPage.strokes.includes(rightInk)&&liveInk()===before,'共享撤销作用到了副文档');
+   });
+   await check(size,'分屏边界拒绝手掌和书写中的误触，普通手指仍能调整比例',async()=>{
+    const capture=divider.setPointerCapture,ratio=()=>divider.getAttribute('aria-valuenow'),initial=ratio();
+    divider.setPointerCapture=()=>{};
+    const drag=width=>{
+     const r=box(divider),cx=r.left+r.width/2;
+     fire(divider,'pointerdown',112,cx,y,'touch',width);fire(divider,'pointermove',112,cx+90,y,'touch',width);
+     fire(divider,'pointerup',112,cx+90,y,'touch',1);
+    };
+    try{
+     await stroke(x,y,25,15,left,()=>drag(8));assert(ratio()===initial,'正在书写时分屏比例被改变');
+     drag(48);assert(ratio()===initial,'手掌改变了分屏比例');
+     drag(8);assert(ratio()!==initial,'正常拖动分屏失效');
+    }finally{divider.setPointerCapture=capture}
+   });
+  }
+  await check(size,'无未处理的页面异常',()=>{assert(!win.uiErrors.length,win.uiErrors.join(' / '))});
+ }finally{
+  dev.frame.remove();$('#host').style.height='0px';
+  const cleanup=indexedDB.deleteDatabase(dev.dbName);
+  await Promise.race([new Promise(resolve=>{cleanup.onsuccess=cleanup.onerror=resolve}),delay(300)]);
+ }
+}
+async function run(){
+ $('#run').disabled=true;delete $('#report').dataset.done;success=failure=0;$('#results').replaceChildren();
+ const only=new URL(location.href).searchParams.get('size');
+ try{for(const spec of cases.filter(row=>!only||only===row[0])){ $('#report').textContent=spec[0]+' 正在验收';await runSize(spec)}}
+ catch(err){failure++;const li=document.createElement('li');li.textContent=err.stack;li.dataset.result='fail';$('#results').append(li)}
+ $('#report').textContent='通过 '+success+' 项，失败 '+failure+' 项';$('#report').dataset.done='true';$('#run').disabled=false;
+}
+$('#run').onclick=run;
+if(new URL(location.href).searchParams.get('run')==='1')run();
+</script></html>

@@ -1,0 +1,52 @@
+<!doctype html><meta charset="utf-8"><title>251 MiB PDF 镜像与外部导出</title><pre id="result">准备</pre><script type="module">
+import {externalPdfFixture,testNativeFiles} from './large-pdf-fixture.mjs';
+import {load,save,state} from './data.js';
+import {importPdf} from './pdf.js';
+import {startNativeMirror,flushNativeMirror,exportNativeMirror} from './native-mirror.js';
+import {readBackup} from './backup.js';
+import {decodeBase64} from './attachments.js';
+const output=document.querySelector('pre'),log=m=>output.textContent+='\n'+m,check=(ok,m)=>{if(!ok)throw Error(m);log('PASS '+m)};
+const dbName='qa-mirror-pdf-'+crypto.randomUUID(),real=indexedDB,open=real.open.bind(real);
+Object.defineProperty(window,'indexedDB',{value:{open:(_,v)=>v?open(dbName,v):open(dbName)}});
+const folder=await navigator.storage.getDirectory(),target=await folder.getFileHandle(dbName,{create:true});
+const writer=await target.createWritable();let writes=Promise.resolve();
+const transport=testNativeFiles();let pending,exported;const files=new Map();
+let h={files:[],head:'',clock:0,revision:0,folder:'content://tree/qa'};
+window.MoxuMirror={
+ listMirrorSnapshots:()=>JSON.stringify(h),
+ beginMirrorSnapshot(name,size,prior,revision,clock){if(prior!==h.head)return '';pending={name,size,revision,clock,parts:[]};return 'ok'},
+ writeMirrorChunk(token,encoded){const bytes=decodeBase64(encoded);
+  if(pending.name.startsWith('export-')){
+   pending.written=(pending.written||0)+bytes.length;writes=writes.then(()=>writer.write(bytes));
+  }else pending.parts.push(new Blob([bytes]));
+  return true},
+ commitMirrorSnapshot(token,sha256){
+  if(pending.name.startsWith('export-')){const ok=pending.written===pending.size;pending=null;return ok}
+  const {name,size,revision,clock,parts}=pending,b=new Blob(parts);pending=null;if(b.size!==size)return false;
+  files.set(name,b);
+  h={...h,revision,clock,head:name,files:[...(name.startsWith('base-')?[]:h.files),{name,size,sha256}]};return true;
+ },cancelMirrorSnapshot(){pending=null},
+ exportMirrorFile(name){writes.then(async()=>{await writer.close();exported=await target.getFile()})
+   .then(()=>window.dispatchEvent(new CustomEvent('moxu-mirror-export',{detail:{ok:true}})),
+    err=>window.dispatchEvent(new CustomEvent('moxu-mirror-export',{detail:{error:err.message}})));
+  return true}
+};
+try{
+ await load();await startNativeMirror();const raw=await externalPdfFixture(),ref=transport.add(raw);
+ const d=await importPdf(ref,null),afterImport=transport.stats.bytes;
+ await save(d);state.items.push(d);await flushNativeMirror();
+ check(h.files[0].size<32768&&transport.stats.bytes===afterImport,'导入后私有基线只保存原文定位符');
+ const base=await readBackup(files.get(h.head),{allowManagedPdfs:true,verifyPdfs:false});check(base.items[0].pdf.fileId===ref.fileId,'私有备份能还原相同持久文件标识');
+ d.recent=Date.now();d.lastPage=1;await save(d,false,{metadata:true});await flushNativeMirror();
+ const p=d.pages[1];p.strokes.push({id:'i',tool:'pen',points:[[0,0],[5,5]]});await save(d,false,{page:p});await flushNativeMirror();
+ check(h.files.length===2&&h.head.startsWith('delta-'),'笔迹产生一个小增量');
+ await flushNativeMirror({baseline:true});check(transport.stats.bytes===afterImport,'返回、书写、压缩均没有重新读取 PDF 字节');
+ const retained=h.head;log('正在导出完整附件…');await exportNativeMirror();
+ check(h.head===retained&&exported.size>raw.size&&transport.stats.bytes-afterImport===raw.size,'系统导出读取原文恰好一遍，保留私有基线');
+ const restored=await readBackup(exported),source=restored.items[0].pdf;check(source instanceof Blob&&source.size===raw.size,'可移植备份完整还原 251 MiB 字节');
+ const comparison=new Uint8Array(await source.slice(-4096).arrayBuffer()),original=new Uint8Array(await raw.slice(-4096).arrayBuffer());
+ check(comparison.every((v,i)=>v===original[i])&&restored.items[0].pages[1].strokes[0].id==='i','还原文件尾与笔迹一致');
+ log(JSON.stringify({size:raw.size,importReads:afterImport,privateReads:0,externalReads:transport.stats.bytes-afterImport,exportBytes:exported.size}));log('ALL PASS');document.documentElement.dataset.result='pass';
+}catch(e){log('FAIL '+(e.stack||e));document.documentElement.dataset.result='fail'}
+finally{transport.restore();await writer.abort().catch(()=>{});await folder.removeEntry(dbName);real.deleteDatabase(dbName)}
+</script>

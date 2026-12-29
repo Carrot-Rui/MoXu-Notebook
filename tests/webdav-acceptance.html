@@ -1,0 +1,184 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>墨序 WebDAV 双设备验收</title>
+<h1>WebDAV 双设备与故障恢复验收</h1><p>临时 IndexedDB、模拟 DAV 目录及二进制附件，均在当前窗口中运行。</p><ol></ol><p id="summary">运行中</p>
+<script type="module">
+const tests=document.querySelector('ol'),summary=document.querySelector('#summary');
+let passed=0;function check(ok,label){if(!ok)throw Error(label);const li=document.createElement('li');li.textContent='通过 '+label;tests.append(li);passed++}
+async function fails(run,pattern){try{await run();return false}catch(e){return pattern.test(e.message)}}
+const real=indexedDB,open=real.open.bind(real),prefix='moxu-dav-test-'+crypto.randomUUID(),handles=[];let device='A';
+Object.defineProperty(window,'indexedDB',{value:{open:(name,...args)=>{const r=open(name==='moxu-notebook-local'?prefix+device:name,...args);r.addEventListener('success',()=>handles.push(r.result));return r}}});
+function mockDAV(){
+ const dirs=new Set(),files=new Map(),puts=[];let fault='';
+ return {dirs,files,puts,fail(value){fault=value},async request(method,raw,options={}){
+  const path=new URL(raw).pathname;
+  if(fault==='auth')return {status:401};
+  if(method==='MKCOL'){if(dirs.has(path))return {status:405};dirs.add(path);return {status:201}}
+  if(method==='PROPFIND'){
+   if(!dirs.has(path)&&!files.has(path))return {status:404};
+   const rows=options.depth==='1'?[...files.keys()].filter(k=>k.startsWith(path)).reverse():[];
+   return {status:207,blob:new Blob(['<D:multistatus xmlns:D="DAV:">'+rows.map(k=>'<D:response><D:href>'+k+'</D:href></D:response>').join('')+'</D:multistatus>'])};
+  }
+  if(method==='PUT'){
+   if(files.has(path))return {status:412};
+   if(fault==='commit'&&path.endsWith('.json')){fault='';return {status:503}}
+   files.set(path,options.body);puts.push(path);
+   if(fault==='lostAck'&&path.endsWith('.json')){fault='';throw Error('connection lost after commit')}
+   return {status:201};
+  }
+  if(fault==='download'&&path.includes('/assets/')){fault='';throw Error('download interrupted')}
+  if(!files.has(path))return {status:404};return {status:200,blob:files.get(path)};
+ }};
+}
+try{
+ const base=location.pathname.includes('/tests/')?'../dist/':'./';
+ const {load,state,save,paper}=await import(base+'data.js'),{exportDelta,acknowledgeDelta}=await import(base+'backup.js'),{reconcileWebDav,syncWebDavNow}=await import(base+'webdav-sync.js');
+ const dav=mockDAV(),id='a'.repeat(64),sync=(opts={})=>reconcileWebDav({endpoint:'https://mock.invalid/dav/',remoteId:id,request:dav.request,...opts});
+ const openDevice=async name=>{device=name;await load()};
+ await openDevice('A');const page=paper('blank'),audio=new Blob([new Uint8Array(400000).fill(59)],{type:'audio/webm'});page.recordings=[{audioId:'sample',startTime:4000,mimeType:audio.type,blob:audio}];
+ const a={id:'dav-note',name:'课堂笔记',type:'note',parent:null,pages:[page]};state.items.push(a);
+ const ink={id:crypto.randomUUID(),tool:'pen',color:'#334455',w:4,points:[[10,20,.4,0],[40,30,.7,20]]};page.strokes.push(ink);await save(a);
+ const manual=await exportDelta();await acknowledgeDelta(manual);
+ check(!(await exportDelta()).operations.length,'手动备份已经确认');
+ dav.fail('auth');check(await fails(()=>sync(),/401/),'鉴权失败保留本机操作');
+ dav.fail('commit');check(await fails(()=>sync(),/503/)&&dav.files.size===1,'上传中断仅留下已校验内容寻址附件');
+ const first=await sync();check(first.pushed===manual.operations.length&&first.pulled===0,'手动备份后仍可向 WebDAV 发送全部初始操作');
+ check(dav.puts.filter(p=>p.includes('/assets/')).length===1,'重试不重复上传 400 KB 附件');
+ await openDevice('B');dav.fail('download');check(await fails(()=>sync(),/interrupted/)&&!state.items.length,'下载中断未写入半份笔记');
+ check(await fails(()=>sync({canApply:()=>false}),/书架/)&&!state.items.length,'编辑期间保持合并待处理');
+ const b=await sync();const replica=state.items[0];
+ check(b.pulled===first.pushed&&!b.pushed&&replica.pages[0].recordings[0].blob.size===400000&&replica.pages[0].strokes[0].id===ink.id,'第二设备合并笔迹与附件且不回传相同操作');
+ replica.pages[0].strokes.push({id:crypto.randomUUID(),tool:'pen',color:'#123456',w:2,points:[[100,10,.5,0]]});await save(replica,false,{page:replica.pages[0]});
+ await openDevice('A');let doc=state.items[0];doc.name='同步课';await save(doc);
+ dav.fail('lostAck');check(await fails(()=>sync(),/connection lost/),'提交成功但回执丢失可恢复');const count=dav.puts.length;
+ const replay=await sync();check(replay.pushed===0&&replay.pulled===0&&dav.puts.length===count,'重放已提交批次不重复发包');
+ await openDevice('B');const edit=await sync();check(edit.pulled>0&&edit.pushed>0&&state.items[0].name==='同步课','交错的远端改名与本地新笔迹均保留');
+ await openDevice('A');await sync();check(state.items[0].pages[0].strokes.length===2&&state.items[0].name==='同步课','两个设备收敛到同一页面');
+ check(!(await sync()).pushed&&!(await sync()).pulled,'重复拉取与定时重入幂等');
+ const nasal=mockDAV();check((await sync({remoteId:'b'.repeat(64),request:nasal.request})).pushed>0&&nasal.files.size===2,'更换 NAS 具有独立游标并完整初始化');
+ dav.files.clear();check((await sync()).pushed>0&&dav.files.size===2,'清空远端目录后可用本机历史恢复');
+ const bridged=mockDAV(),files=new Map(),sizes=[],verbs=new Set(),target='https://mock.invalid/bridge/';
+ const decode=s=>Uint8Array.from(atob(s),char=>char.charCodeAt(0)),encode=bytes=>{
+  let s='';for(let i=0;i<bytes.length;i+=8192)s+=String.fromCharCode(...bytes.slice(i,i+8192));return btoa(s)
+ };
+ const stage=blob=>{const token=crypto.randomUUID();files.set(token,{parts:[blob]});return token};
+ window.MoxuSyncBridge={
+  configuration:()=>JSON.stringify({url:target,remoteId:'c'.repeat(64)}),
+  beginFile:()=>stage(new Blob()),dropFile:token=>{files.delete(token)},
+  appendFile(token,s){const b=decode(s);sizes.push(b.length);files.get(token).parts.push(new Blob([b]));return true},
+  readFile(token,from,n){sizes.push(n);return encode(files.get(token).bytes.subarray(from,from+n))},
+  async httpRequest(reqId,method,url,headers,base64){
+   verbs.add(method);const h=JSON.parse(headers);
+   if(h.Authorization||h.Cookie)throw Error('JS 意外带有凭据');
+   const body=method==='PUT'?h['X-Moxu-File']?new Blob(files.get(h['X-Moxu-File']).parts):new Blob([decode(base64)]):null;
+   const response=await bridged.request(method,url,{depth:h.Depth,body});
+   const data={status:response.status};
+   if(response.blob){data.file=stage(response.blob);files.get(data.file).bytes=new Uint8Array(await response.blob.arrayBuffer());data.size=response.blob.size}
+   window.moxuDavResponse(reqId,JSON.stringify(data));
+  }
+ };
+ const bridgeUp=await syncWebDavNow();await openDevice('C');const bridgeDown=await syncWebDavNow();
+ check(bridgeUp.pushed>0&&bridgeDown.pulled===bridgeUp.pushed&&state.items[0].pages[0].recordings[0].blob.size===audio.size,'实际 JS Bridge 的同步控制器上传并在空设备下载完整附件');
+ check(verbs.size===4&&sizes.filter(n=>n===192*1024).length>=4&&Math.max(...sizes)<=192*1024&&!files.size,'桥接单次最大 192 KiB，上传与下载都有分片且临时句柄已全部释放');
+ const {purgeTrashedDocument}=await import(base+'data.js'),{makeBackup,readBackup}=await import(base+'backup.js');
+ const {webDavReceipts}=await import(base+'delta-backup.js');
+ const delayed=mockDAV(),remoteId='d'.repeat(64),retrySync=()=>sync({remoteId,request:delayed.request});
+ await openDevice('D');
+ const source={id:'dav-purge',name:'恢复前',type:'note',parent:null,pages:[paper()]};
+ state.items.push(source);await save(source);const original=await makeBackup();
+ async function purge(){const doc=state.items[0];doc.deleted=true;await save(doc);await purgeTrashedDocument(doc.id)}
+ async function restore(name){
+  const backup=await readBackup(original);backup.items[0].name=name;
+  await save(null,true,null,backup);await load();
+ }
+ await purge();await restore('首次恢复');await retrySync();
+ await openDevice('E');await retrySync();
+ await openDevice('D');await purge();await retrySync();
+ const path=delayed.puts.at(-1),marker=delayed.files.get(path);
+ await restore('再次恢复');await retrySync();
+ delayed.files.delete(path);await openDevice('E');
+ check(await fails(retrySync,/较早的增量包/)&&state.items[0]?.name==='首次恢复'&&(await webDavReceipts(remoteId)).size===1,
+  '只有第二次恢复包时保留原文件，不为缺少删除记录的批次写入回执');
+ delayed.files.set(path,marker);
+ const retried=await retrySync();
+ check(retried.pulled>0&&!retried.pushed&&state.items[0]?.name==='再次恢复'&&(await webDavReceipts(remoteId)).size===3&&!(await retrySync()).pulled,
+  '删除记录到达后自动重试恢复，确认全部批次且不重复合并');
+ const orphan=mockDAV(),syncOrphan=()=>sync({remoteId:'d'.repeat(64),request:orphan.request});
+ await openDevice('F');
+ const obsolete={id:'old',name:'已永久删除',type:'note',parent:null,pages:[{...paper(),recordings:[{audioId:'oldClip',startTime:1,mimeType:'audio/webm',blob:audio}]}]};
+ const keep={id:'new',name:'独立笔记',type:'note',parent:null,pages:[paper()]};
+ await save([obsolete,keep]);state.items.push(obsolete,keep);await syncOrphan();
+ obsolete.deleted=true;await save(obsolete);await purgeTrashedDocument('old');await syncOrphan();
+ orphan.files.delete(orphan.puts.find(key=>key.includes('/assets/')));
+ await openDevice('G');await syncOrphan();
+ check(state.items.length===1&&state.items[0].id==='new'&&!(await syncOrphan()).pulled,'先过滤已永久删除的记录，缺失的旧录音不阻断正常笔记');
+ const {applyDelta}=await import(base+'delta-backup.js');
+ const batchDav=mockDAV(),batchId='1'.repeat(64),limits={commitBytes:4096,assetBytes:128*1024,chunkBytes:64*1024,batchOps:21,batchBytes:14000};
+ const batchSync=extra=>sync({remoteId:batchId,request:batchDav.request,limits,...extra});
+ await openDevice('H');
+ const books=Array.from({length:14},(_,i)=>({id:'book-'+i,type:'note',name:'笔记 '+i,parent:'folder',pages:[paper()]}));
+ books.unshift({id:'folder',type:'folder',parent:null,name:'归档'});
+ const large=books[1].pages[0];
+ large.strokes.push({tool:'text',text:'x'.repeat(18500),x:1,y:1});
+ large.recordings=[{audioId:'large',startTime:2,mimeType:audio.type,blob:audio}];
+ // This independent folder commit must be acknowledged even if all remaining
+ // commits span documents from later batches. Physical op IDs are randomized.
+ await save(books[0]);state.items.push(books[0]);await batchSync();
+ await save(books.slice(1));state.items.push(...books.slice(1));await batchSync();
+ const published=[...batchDav.files].filter(([name])=>name.endsWith('.json'));
+ check(published.length>1&&published.every(([,blob])=>blob.size<=limits.commitBytes),'根据 UTF-8 实际字节拆分提交，超大单条操作另存分片');
+ check([...batchDav.files].every(([,blob])=>blob.size<=limits.assetBytes),'大附件不突破单个原生文件上限');
+ await openDevice('I');
+ let merges=0,largest=0;
+ const merge=async(input,opts)=>{
+  largest=Math.max(largest,input.operations.length);
+  if(++merges===3)throw Error('模拟中断');
+  return applyDelta(input,opts);
+ };
+ check(await fails(()=>batchSync({merge}),/模拟中断/)&&state.items.length>0&&state.items.length<books.length,'分批合并中断只提交已完成的独立笔记');
+ const firstAck=await webDavReceipts(batchId);
+ const complete=new Set(state.items.map(book=>book.id)),expected=new Set();
+ for(const [name,blob] of published){
+  let pkg=JSON.parse(await blob.text());
+  if(pkg.parts){
+   const chunks=pkg.parts.map(part=>batchDav.files.get(name.replace(/commits\/[a-f0-9]+\.json$/,'assets/'+part.hash)));
+   pkg=JSON.parse(await new Blob(chunks).text());
+  }
+  if(pkg.operations.every(op=>complete.has(op.docId)))expected.add(name.split('/').pop().slice(0,-5));
+ }
+ check(firstAck.size===expected.size&&[...expected].every(id=>firstAck.has(id)),'逐一核对中断时已完整写入的提交与回执 '+expected.size+'/'+published.length);
+ const finished=await batchSync({merge});
+ check(largest<=limits.batchOps&&merges>3&&state.items.length===books.length&&!finished.pushed,'分批限制操作数，重试时不遗漏文件、不重复上传');
+ check(firstAck.size>0&&(await webDavReceipts(batchId)).size===published.length,'仅在整个提交的依赖全部落库后记录回执，重试从已完成批次继续');
+ const received=state.items.find(d=>d.id==='book-0').pages[0];
+ check(received.strokes[0].text===large.strokes[0].text&&received.recordings[0].blob.size===audio.size&&
+  (await received.recordings[0].blob.arrayBuffer()).byteLength===audio.size&&!(await batchSync()).pulled,'分片重组后校验正文和二进制附件，重复拉取幂等');
+ await openDevice('J');
+ // Simulate a previous WebView being reclaimed while it was staging a download.
+ const {withInkDatabase}=await import(base+'data.js'),{request:readRow,finished:committed}=await import(base+'idb.js');
+ const scratch=['dav-inbox','interrupted','rows','stale','commit'],neighbor=['audio-part','untouched','clip',0];
+ const journal=async(key)=>withInkDatabase(({db})=>readRow(db.transaction('journal').objectStore('journal').get(key)));
+ await withInkDatabase(async({db})=>{
+  const tx=db.transaction('journal','readwrite'),done=committed(tx);
+  tx.objectStore('journal').put([{docId:'stale'}],scratch);tx.objectStore('journal').put(42,neighbor);
+  await done;
+ });
+ const chunk=[...batchDav.files].find(([name,b])=>name.includes('/assets/')&&b.size===limits.chunkBytes);
+ batchDav.files.set(chunk[0],new Blob([new Uint8Array(chunk[1].size)]));
+ check(await fails(()=>batchSync(),/校验|损坏/)&&!state.items.some(d=>d.id==='book-0'),'损坏的分片不能生成半份文档或错误回执');
+ batchDav.files.set(chunk[0],chunk[1]);await batchSync();
+ check(state.items.length===books.length,'恢复正确分片后可继续同步');
+ check(!await journal(scratch)&&await journal(neighbor)===42,'新会话只回收崩溃遗留的同步暂存，保留其他恢复日志');
+ const {withInbox}=await import(base+'dav-batches.js');
+ await withInbox(async inbox=>{
+  const pkg=await exportDelta(0,{remoteId:'2'.repeat(64),binaryAssets:true});
+  await inbox.stage('test-lock',pkg,4096);
+  const batches=[...inbox.batches(limits)];
+  check(await fails(()=>withInbox(()=>{}),/正在同步/)&&(await inbox.read(batches[0])).length>0,'同步锁阻止其他窗口清理活动中的下载批次');
+  const receipts=[],ack=async rows=>receipts.push(...rows);
+  await inbox.confirm(batches[0],ack);
+  check(batches.length>1&&!receipts.length,'同一次提交跨越多批时，尚未完成的提交没有回执');
+  for(const batch of batches.slice(1))await inbox.confirm(batch,ack);
+  check(receipts.length===1&&receipts[0].id==='test-lock'&&receipts[0].ops.length===pkg.operations.length,'最后一批完成后只确认一次，包含全部操作');
+ });
+ summary.textContent='通过 '+passed+' 项，失败 0 项';
+}catch(e){summary.textContent='失败 '+e.message;console.error(e)}finally{for(const h of handles)h.close();for(const d of ['A','B','C','D','E','F','G','H','I','J'])real.deleteDatabase(prefix+d);summary.dataset.done='true'}
+</script></html>

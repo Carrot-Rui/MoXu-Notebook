@@ -1,0 +1,45 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>墨序页面管理验收</title>
+<style>body{margin:12px;font:15px system-ui}iframe{width:min(100%,1050px);height:610px;border:0}pre{white-space:pre-wrap}</style>
+<h1>106 页导航与编辑验收</h1><pre id="log">运行中</pre><iframe title="临时笔记"></iframe>
+<script type="module">
+const frame=document.querySelector('iframe'),out=document.querySelector('pre'),base=new URL(location.pathname.includes('/tests/')?'../dist/':'./',location.href);
+const delay=ms=>new Promise(r=>setTimeout(r,ms)),msgs=[];
+function check(result,msg){if(!result)throw Error(msg);msgs.push('通过 · '+msg);out.textContent=msgs.join('\n')}
+async function wait(f,msg,limit=6500){const start=performance.now();while(performance.now()-start<limit){const r=f();if(r)return r;await delay(35)}throw Error(msg)}
+function bootstrap(name){
+ const open=indexedDB.open.bind(indexedDB);indexedDB.open=(n,...args)=>open(n==='moxu-notebook-local'?name:n,...args);
+ if(navigator.serviceWorker)navigator.serviceWorker.register=()=>Promise.reject(Error('独立测试'));
+ window.appModule=name=>import('./'+name+'.js');
+}
+async function run(){
+ const name='moxu-page-gallery-'+crypto.randomUUID(),html=await(await fetch(new URL('index.html',base))).text();
+ frame.srcdoc=html.replace('<head>','<head><base href="'+base.href+'"><script>('+bootstrap.toString()+')('+JSON.stringify(name)+')<\/script>');
+ await wait(()=>frame.contentDocument.querySelector('#total'),'书架未加载');
+ const win=frame.contentWindow,doc=win.document,q=s=>doc.querySelector(s),data=await win.appModule('data');
+ const folderNote={type:'note',id:'testPages',parent:null,name:'页面验收',lastPage:91,pageMode:'horizontal',pagesPerView:1,created:1,updated:1};
+ folderNote.pages=Array.from({length:106},(_,i)=>({...data.paper(i%3===0?'grid':'blank'),id:'p'+i}));
+ const pages=folderNote.pages;pages[90].strokes=[{tool:'pen',id:'old',points:[[10,10,.5,0],[50,90,.8,30]],w:3,color:'#123456'}];pages[90].bookmark='考点';pages[30].strokes=[{tool:'eraser',points:[[0,0,.3,0]]}];pages[69].strokes=[{tool:'pen',deleted:true,points:[[0,0,.3,0]]}];pages[1].bookmark='开场';
+ data.state.items.push(folderNote);await data.save(folderNote);
+ q('#search').dispatchEvent(new win.Event('input',{bubbles:true}));q('[data-open=testPages]').click();await wait(()=>q('#wetInk')?.onpointerdown,'书写输入未就绪');
+ const popup=()=>q('#dialog[open] .pageBrowser'),open=async()=>{q('.primaryEditor [data-act=pageLibrary]').click();await wait(popup,'缩略图未打开');await delay(230)};
+ let list=()=>q('.thumbnailGrid');
+ const btn=s=>{const b=q(s);if(!b||b.disabled||b.hidden)throw Error('按钮不可用 '+s);b.click()};
+ await open();
+ const cur=q('[aria-current=page][data-browse-page]'),bounds=cur?.getBoundingClientRect(),clip=list().getBoundingClientRect();
+ check(cur?.dataset.browsePage==='91'&&bounds.top>=clip.top-3&&bounds.bottom<=clip.bottom+3,'打开 106 页笔记时第 92 页完整可见并高亮');
+ check(q('.pageGalleryFooter').querySelectorAll('button').length===2&&!q('.pageJumpForm,.pageBatches'),'默认底部只有添加空白页和目录大纲');
+ const tiles=[...doc.querySelectorAll('.galleryTrack .pageTile')];const start=tiles[0].offsetTop;
+ check(tiles.length<40&&tiles.filter(t=>t.offsetTop===start).length===4,'可见行显示四列，屏幕外缩略图按需挂载');
+ await wait(()=>q('.galleryTrack .paperSample img')?.naturalWidth,'缩略图未解码');check(true,'实际缩略图解码并替换占位');
+ btn('[data-filter=bookmarks]');check(q('[data-browse-page="1"]')&&q('[data-browse-page="90"]')&&doc.querySelectorAll('[data-browse-page]').length===2,'书签筛选保留原页码');
+ btn('[data-filter=annotated]');check(doc.querySelectorAll('[data-browse-page]').length===1&&q('[data-browse-page="90"]'),'已批注筛选忽略橡皮和软删除笔迹');
+ btn('[data-filter=all]');list().scrollTo(0,list().scrollHeight);await wait(()=>q('[data-browse-page="105"]'),'无法到达末页');btn('[data-browse-page="105"]');await wait(()=>folderNote.lastPage===105&&!q('#dialog').open,'未跳至末页');check(true,'自然滚动跳转至第 106 页');
+ await open();btn('[data-filter=annotated]');btn('.pageTileMenu');btn('[data-tile-action=copy]');await wait(()=>folderNote.pages.length===107&&!q('#dialog').open,'复制失败');check(folderNote.lastPage===91&&folderNote.pages[91].strokes.length===1&&folderNote.pages[91].strokes[0].id!=='old','复制非当前缩略图后生成独立的页 ID、笔迹 ID');
+ await open();btn('[data-filter=annotated]');btn('[data-page-index="91"] .pageTileMenu');btn('[data-tile-action=delete]');await wait(()=>q('[data-act=confirmBatchDelete]'),'缺少删除确认');btn('[data-act=confirmBatchDelete]');await wait(()=>folderNote.pages.length===106&&!q('#dialog').open,'删除失败');check(folderNote.pages[90].id==='p90','单页删除需确认，原批注页保留');
+ await open();btn('[data-filter=bookmarks]');btn('.pageTileMenu');btn('[data-tile-action=select]');btn('[data-page-check="90"]');check(q('[data-selected-count]').textContent.includes('2')&&!q('.pageBatchActions').hidden&&q('.pageGalleryFooter').hidden,'多选两页后才出现批量导出、移动和删除');
+ btn('[data-clear-choice]');check(q('.pageBatchActions').hidden&&!q('.pageGalleryFooter').hidden,'取消多选恢复简洁页脚');btn('[data-act=newBlankPage]');await wait(()=>folderNote.pages.length===107&&!q('#dialog').open,'未添加空白页');check(folderNote.pages[folderNote.lastPage].type==='blank'&&!folderNote.pages[folderNote.lastPage].strokes.length,'添加空白页直接插入当前页之后');
+ await open();btn('[data-act=outline]');await wait(()=>q('.outlineList'),'目录未打开');check(q('#dialog').textContent.includes('考点'),'目录大纲列出实际书签');
+ out.textContent+='\n全部通过（'+msgs.length+' 项）';document.body.dataset.done='pass';
+}
+run().catch(e=>{out.textContent+='\n失败 · '+e.message;document.body.dataset.done='fail'});
+</script></html>

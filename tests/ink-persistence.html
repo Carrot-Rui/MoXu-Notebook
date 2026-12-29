@@ -1,0 +1,240 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>笔迹持久化验收</title>
+<pre id="report">运行中</pre>
+<script type="module">
+const report=document.querySelector('#report'),results=[],base=new URL('../dist/',location.href);
+const html=await (await fetch(new URL('index.html',base))).text();
+const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const request=r=>new Promise((resolve,reject)=>{r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)});
+const assert=(ok,why)=>{if(!ok)throw Error(why)};
+async function until(fn,message){
+ const start=performance.now();
+ while(!fn()){if(performance.now()-start>5000)throw Error(message);await delay(20)}
+}
+class MemoryStorage{
+ getItem(key){return this[key]??null}
+ setItem(key,value){this[key]=String(value)}
+ removeItem(key){delete this[key]}
+}
+function boot(name){
+ const open=indexedDB.open.bind(indexedDB);
+ indexedDB.open=(key,...args)=>open(key==='moxu-notebook-local'?name:key,...args);
+ Object.defineProperty(window,'localStorage',{value:parent.logs});
+ Object.defineProperty(window,'sessionStorage',{value:parent.session});
+ window.readModule=path=>import(path);
+ window.MoxuAndroid={};
+}
+const stroke=x=>({tool:'pen',points:[[x,1],[x,2]],w:2,color:'#101010'});
+const note=id=>({id,name:id,created:100,type:'note',parent:null,pages:[{id:'p',w:595,h:842,type:'blank',strokes:[]}]});
+async function test(name,run){
+ const db='ink-test-'+crypto.randomUUID(),frames=[];
+ window.logs=new MemoryStorage();window.session=new MemoryStorage();
+ async function open(ui=false){
+  const frame=document.createElement('iframe');frames.push(frame);frame.width=1100;frame.height=730;
+  const script='<base href="'+base+'"><script>('+boot.toString()+')("'+db+'")<\/script>';
+  frame.srcdoc=ui?html.replace('<head>','<head>'+script):script;document.body.append(frame);
+  const win=frame.contentWindow,$=s=>frame.contentDocument?.querySelector(s);
+  await until(()=>win.readModule,'测试页未启动');
+  const data=await win.readModule('./data.js');
+  if(ui)await until(()=>$('.shelfHeading'),'书架未就绪');
+  else await data.load();
+  return {win,$,data,close:()=>frame.remove()};
+ }
+ try{
+  const seed=await open();await seed.data.save([note('A'),note('B')]);seed.close();
+  await run(open);
+  results.push('PASS '+name);
+ }catch(err){results.push('FAIL '+name+' '+err.message);console.error(name,err)}
+ finally{for(const frame of frames)frame.remove();indexedDB.deleteDatabase(db)}
+ report.textContent=results.join('\n');
+}
+async function draw(s,side=false){
+ const scope=side?'.secondaryEditor ':'.primaryEditor ';
+ const wet=s.$(scope+'canvas[aria-label="书写画布"]'),dry=s.$(scope+'canvas[aria-hidden=true]');
+ await until(()=>wet?.onpointerdown&&wet.clientWidth&&dry.width>300,'画布未准备好');
+ const m=dry.getContext('2d').getTransform(),dpr=dry.width/dry.clientWidth,r=wet.getBoundingClientRect();
+ const x=r.left+(m.e+m.a*(170-595/2))/dpr,y=r.top+(m.f+m.d*96)/dpr;
+ wet.setPointerCapture=()=>{};
+ for(const [i,t] of ['down','move','up'].entries())wet.dispatchEvent(new s.win.PointerEvent('pointer'+t,{
+  bubbles:true,button:i===1?-1:0,buttons:i===2?0:1,pointerType:'pen',pointerId:43,clientX:x+i*18,clientY:y+i*2,pressure:i===2?0:.7
+ }));
+}
+async function editor(open,setup){
+ const s=await open(true);
+ if(setup){const doc=await s.data.ensurePages(s.data.item('A'));setup(doc);await s.data.save(doc)}
+ s.$('[data-open=A]').click();
+ await until(()=>s.$('#wetInk')?.onpointerdown,'未打开 A');
+ const {editorAction}=await s.win.readModule('./editor.js');
+ const proto=s.win.IDBObjectStore.prototype,put=proto.put;
+ proto.put=function(...args){
+  const result=put.apply(this,args);
+  if(this.name==='pages'&&s.abort>0){s.abort--;this.transaction.abort()}
+  return result;
+ };
+ const stored=id=>s.data.withInkDatabase(async({db})=>(await request(db.transaction('pages').objectStore('pages').get([id,'p']))).data.strokes.length);
+ return Object.assign(s,{editorAction,stored,abort:1});
+}
+await test('首页缩略图不能掩盖笔迹写入失败',async open=>{
+ const s=await editor(open);await draw(s);
+ await until(()=>s.data.item('A').thumb,'未刷新封面');
+ assert(await s.stored('A')===0,'测试未触发写入中止');
+ assert(s.$('[data-editor-saved]').hasAttribute('data-error'),'保存状态误报成功');
+ await draw(s);assert(await s.stored('A')===2,'下一笔没有连同失败笔迹写入');
+ assert(!s.$('[data-editor-saved]').hasAttribute('data-error'),'成功后未解除错误');
+});
+await test('标签切换后系统返回仍保留 A 的末笔',async open=>{
+ const s=await editor(open);await draw(s);await s.editorAction('tab-B');await s.editorAction('systemBack');
+ assert(s.$('.shelfHeading')&&await s.stored('A')===1,'切换后丢笔');
+});
+await test('连续失败时留在 A，恢复写入后可重新切换',async open=>{
+ const s=await editor(open);s.abort=2;await draw(s);await s.editorAction('tab-B').catch(()=>{});
+ assert(s.$('.primaryEditor .paneCaption').textContent==='A','跳过失败页');
+ await s.editorAction('tab-B');assert(await s.stored('A')===1,'重试未保存');
+});
+await test('关闭分屏前保存副文档的失败笔迹',async open=>{
+ const s=await editor(open);await s.editorAction('ref-B');await draw(s,true);await s.editorAction('sharedClose');
+ assert(s.$('.secondaryEditor').hidden&&await s.stored('B')===1,'分屏关闭时丢笔');
+});
+await test('显式翻页前确认末笔，连续失败后可再翻页',async open=>{
+ const s=await editor(open,doc=>{doc.pageMode='horizontal';doc.pages.push({...note('A').pages[0],id:'p2'})});
+ s.abort=2;await draw(s);await s.editorAction('next').catch(()=>{});
+ assert(s.data.item('A').lastPage===0,'连续写入失败仍翻页');
+ await s.editorAction('next');assert(s.data.item('A').lastPage===1&&await s.stored('A')===1,'再翻页未保存');
+});
+await test('抬笔立即系统返回，先重试失败事务再回书架',async open=>{
+ const s=await editor(open);await draw(s);await s.editorAction('systemBack');
+ assert(s.$('.shelfHeading')&&await s.stored('A')===1,'系统返回时丢笔');
+});
+await test('进入后台时主动重试已失败的笔迹',async open=>{
+ const s=await editor(open);await draw(s);
+ assert(await s.stored('A')===0,'测试未触发失败');
+ Object.defineProperty(s.win.document,'hidden',{value:true});
+ s.win.document.dispatchEvent(new s.win.Event('visibilitychange'));
+ await delay(60);assert(await s.stored('A')===1&&!Object.keys(logs).length,'进入后台仍未补写');
+});
+function append(data,x){
+ const doc=data.item('A'),page=doc.pages[0];page.strokes.push(stroke(x));return data.journal(doc,page);
+}
+await test('积压三笔，首笔刚提交时中断也可恢复后两笔',async open=>{
+ const a=await open(),doc=a.data.item('A'),page=doc.pages[0],clear=append(a.data,1);
+ const first=a.data.save(doc,false,{page});append(a.data,2);append(a.data,3);await first;clear();a.close();
+ const b=await open();await b.data.recoverInk();
+ assert(b.data.item('A').pages[0].strokes.length===3,'只剩已提交的首笔');
+ const c=await open();assert(c.data.item('A').pages[0].strokes.length===3&&!Object.keys(logs).length,'恢复未提交或残留日志');
+});
+await test('对中间版本的另一次修改不能被旧日志覆盖',async open=>{
+ const a=await open(),doc=a.data.item('A'),page=doc.pages[0];append(a.data,1);
+ const first=a.data.save(doc,false,{page});append(a.data,2);append(a.data,3);await first;a.close();
+ const b=await open(),other=b.data.item('A');other.pages[0].strokes.push(stroke(9));await b.data.save(other);b.close();
+ const c=await open();await c.data.recoverInk();
+ assert(c.data.item('A').pages[0].strokes.at(-1).points[0][0]===9&&Object.keys(logs).length===1,'旧日志覆盖了新编辑');
+});
+await test('新会话可接管已关闭窗口的未提交笔迹',async open=>{
+ const a=await open();append(a.data,8);a.close();window.session=new MemoryStorage();
+ const b=await open();await b.data.recoverInk();
+ assert(b.data.item('A').pages[0].strokes[0]?.points[0][0]===8,'新会话未恢复');
+});
+await test('复制标签页不能夺取活动窗口的日志',async open=>{
+ const a=await open();append(a.data,5);const b=await open();await b.data.recoverInk();
+ assert(!b.data.item('A').pages[0].strokes.length&&Object.keys(logs).length===1,'活跃窗口日志被误用');
+});
+await test('同 ID 的新文档不能被旧日志覆盖',async open=>{
+ const a=await open();append(a.data,4);a.close();
+ const b=await open(),other=note('A');other.created=200;other.pages[0].strokes.push(stroke(9));await b.data.save(other);b.close();
+ const c=await open();await c.data.recoverInk();
+ assert(c.data.item('A').pages[0].strokes[0].points[0][0]===9,'旧笔迹覆盖新文档');
+});
+await test('其他写入改变同页内容后保留冲突日志和新笔迹',async open=>{
+ const a=await open();append(a.data,4);a.close();
+ const b=await open(),doc=b.data.item('A');doc.pages[0].strokes.push(stroke(7));await b.data.save(doc);b.close();
+ const c=await open();await c.data.recoverInk();
+ assert(c.data.item('A').pages[0].strokes[0].points[0][0]===7&&Object.keys(logs).length===1,'覆盖了新笔迹或丢弃冲突日志');
+});
+await test('同一页存在两份互相冲突的未提交稿时不猜测先后',async open=>{
+ const a=await open();append(a.data,4);a.close();
+ window.session=new MemoryStorage();
+ const b=await open();append(b.data,6);b.close();
+ const c=await open();await c.data.recoverInk();
+ assert(!c.data.item('A').pages[0].strokes.length&&Object.keys(logs).length===2,'冲突时覆盖了原页或丢弃候选稿');
+});
+await test('大页只记录追加笔迹，重开保留原有内容与末笔',async open=>{
+ const a=await open(),doc=a.data.item('A'),page=doc.pages[0];
+ page.strokes=[{...stroke(1),points:Array.from({length:12000},(_,i)=>[i,1])}];await a.data.save(doc);
+ const dot=stroke(2);page.strokes.push(dot);a.data.journal(doc,page,{added:[{stroke:dot,index:1}]});a.close();
+ const b=await open();await b.data.recoverInk();const rows=b.data.item('A').pages[0].strokes;
+ assert(rows.length===2&&rows[0].points.length===12000&&rows[1].points[0][0]===2,'大页缺少末笔');
+});
+await test('日志剩余空间只够写末笔时也能恢复',async open=>{
+ const a=await open(),doc=a.data.item('A'),page=doc.pages[0];
+ page.strokes=[{...stroke(1),points:Array.from({length:4000},(_,i)=>[i,1])}];await a.data.save(doc);
+ Object.defineProperty(logs,'setItem',{value(key,value){
+  if(value.length>4096)throw new DOMException('quota','QuotaExceededError');
+  this[key]=value;
+ }});
+ const dot=stroke(2);page.strokes.push(dot);a.data.journal(doc,page,{added:[{stroke:dot,index:1}]});a.close();
+ const b=await open();await b.data.recoverInk();
+ assert(b.data.item('A').pages[0].strokes.length===2,'已保存的原笔迹挤占了末笔所需日志空间');
+});
+await test('恢复事务中止不能回滚恢复过程中新增的笔迹',async open=>{
+ const a=await open();append(a.data,4);a.close();
+ const b=await open(),proto=b.win.IDBObjectStore.prototype,put=proto.put;
+ let error=false;
+ proto.put=function(...args){
+  const result=put.apply(this,args);
+  if(this.name==='pages'){append(b.data,9);this.transaction.abort()}
+  return result;
+ };
+ await b.data.recoverInk(()=>{error=true});
+ assert(error&&b.data.item('A').pages[0].strokes.at(-1)?.points[0][0]===9,'回滚覆盖了新笔迹');
+ assert(Object.keys(logs).length===2,'原始或新增日志丢失');
+});
+await test('长页擦除、原笔迹修改和图层调整可在 4 KiB 内恢复',async open=>{
+ const a=await open(),doc=a.data.item('A'),p=doc.pages[0];
+ p.strokes=[{...stroke(1),points:Array.from({length:12000},(_,i)=>[i,1])},stroke(2),stroke(3)];
+ await a.data.save(doc);
+ Object.defineProperty(logs,'setItem',{value(k,v){if(v.length>4096)throw Error('quota');this[k]=v}});
+ const [removed]=p.strokes.splice(1,1);
+ a.data.journal(doc,p,{removed:[{stroke:removed,index:1}]});
+ const before=p.strokes[0],after=p.strokes[0]={...before,color:'#ff0000'};
+ a.data.journal(doc,p,{updated:[{before,after,index:0}]});
+ p.layers={ink:{visible:false}};a.data.journal(doc,p,{layersChanged:true});a.close();
+ const b=await open();await b.data.recoverInk();
+ const saved=b.data.item('A').pages[0];
+ assert(saved.strokes.length===2&&saved.strokes[0].points.length===12000&&saved.strokes[0].color==='#ff0000'&&saved.layers?.ink?.visible===false,'大页非追加变更丢失');
+});
+await test('合并记录中一部分已提交，中止后只重放尚未提交的修改',async open=>{
+ const a=await open(),doc=a.data.item('A'),p=doc.pages[0];
+ p.strokes=[{...stroke(1),points:Array.from({length:13000},(_,i)=>[i,1])},stroke(2)];await a.data.save(doc);
+ const dot=stroke(3);p.strokes.push(dot);a.data.journal(doc,p,{added:[{stroke:dot,index:2}]});
+ const first=a.data.save(doc,false,{page:p});
+ const [removed]=p.strokes.splice(1,1);a.data.journal(doc,p,{removed:[{stroke:removed,index:1}]});await first;a.close();
+ const b=await open();await b.data.recoverInk();
+ const rows=b.data.item('A').pages[0].strokes;
+ assert(rows.length===2&&rows.at(-1).points[0][0]===3,'重复追加了已成功写入的笔画或丢失擦除');
+});
+await test('应急区不可写时明确标示并在正常事务成功后恢复',async open=>{
+ const a=await open(),doc=a.data.item('A'),p=doc.pages[0];
+ Object.defineProperty(logs,'setItem',{value(){throw Error('quota')}});
+ append(a.data,9);
+ assert(a.data.unprotectedInk?.has(p),'未报告应急区写入失败');
+ await a.data.save(doc,false,{page:p});assert(!a.data.unprotectedInk.has(p),'成功后仍保留过期警告');
+});
+await test('另一篇笔记、设置或缩略图成功时不能清除页面的保存失败',async open=>{
+ const s=await editor(open),{persist}=await s.win.readModule('./app.js');
+ const a=s.data.item('A'),b=s.data.item('B'),page=a.pages[0],failed=()=>s.$('[data-editor-saved]')?.hasAttribute('data-error');
+ page.bookmark=true;
+ await persist(a,false,{page}).catch(()=>{});
+ assert(failed(),'没有记录页面失败');
+ await persist();assert(failed(),'设置保存掩盖了页面写入失败');
+ await persist(b);assert(failed(),'另一篇笔记掩盖了页面写入失败');
+ await persist(a,false,{metadata:true});assert(failed(),'缩略图掩盖了页面写入失败');
+ await persist(a,false,{page});assert(!failed(),'同一页重试成功后仍有警告');
+});
+await test('独立跟踪整篇资料和页面失败，直到对应范围重新保存',async open=>{
+ const s=await editor(open),{persist}=await s.win.readModule('./app.js');
+ const a=s.data.item('A'),page=a.pages[0],failed=()=>s.$('[data-editor-saved]')?.hasAttribute('data-error');
+ a.name='尚未保存的名称';await persist(a).catch(()=>{});assert(failed(),'未记录整篇保存失败');
+ await persist(a,false,{page});assert(failed(),'保存一页错误地确认了整篇修改');
+ await persist(a);assert(!failed(),'整篇重试未解除警告');
+});
+report.dataset.done='true';
+</script>

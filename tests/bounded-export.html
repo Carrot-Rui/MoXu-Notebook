@@ -1,0 +1,38 @@
+<!doctype html><meta charset="utf-8"><base href="../dist/"><title>大文件矢量导出</title><pre></pre><script type="module">
+import {externalPdfFixture,testNativeFiles} from '../tests/large-pdf-fixture.mjs';
+import {importPdf,exportPdf,withPdf} from './pdf.js';
+const out=document.querySelector('pre');
+function check(ok,msg){if(!ok)throw Error(msg);out.textContent+='PASS '+msg+'\n'}
+const native=testNativeFiles(),read=Blob.prototype.arrayBuffer;
+let largest=0;
+try{
+ const source=await externalPdfFixture(251),doc=await importPdf(native.add(source),null);
+ doc.pages[1].strokes=[{id:'line',points:[[20,20],[80,80]],color:'#102040',tool:'pen',w:3}];
+ const start=native.stats.bytes;
+ Blob.prototype.arrayBuffer=function(){
+  largest=Math.max(largest,this.size);
+  if(this.size>8*1024*1024)throw Error('单次读取了 '+this.size+' 字节');
+  return read.call(this);
+ };
+ const blob=await exportPdf(doc,'editable');
+ check(native.stats.bytes-start<8*1024*1024,'大文件跳过 251 MiB 未引用流');
+ check(largest<=8*1024*1024,'没有把整份原件一次性读入 JS');
+ const exported=await withPdf({pdf:blob},async pdf=>[pdf.numPages,(await pdf.getPage(2)).rotate,!!(await pdf.getAttachments())]);
+ check(exported.join()=== '2,90,true','保留页数、旋转角度和可编辑附件');
+ const copy=await importPdf(new File([blob],'导出.pdf',{type:blob.type}),null);
+ check(copy.pages[1].strokes[0].id==='line'&&copy.pages[1].source===1,'再次导入后笔迹可编辑');
+ const ops=await withPdf(copy,async pdf=>(await (await pdf.getPage(2)).getOperatorList()).fnArray.length);
+ check(ops>=2,'内嵌原件含原始矢量绘制指令');
+ out.textContent+='最大单次读取 '+largest+'，总原文读取 '+native.stats.bytes+'\n';
+ const file=await externalPdfFixture(26,true),shared=await importPdf(native.add(file),null);
+ const mark=native.stats.bytes,both=await exportPdf(shared,'editable');
+ const {openWindowedPdf}=await import('./pdf-windowed.js');
+ const lib=window.PDFLib,opened=await openWindowedPdf(lib,both);
+ const resources=opened.getPages().map(p=>p.node.lookup(lib.PDFName.of('LargeResource')));
+ check(resources.length===2&&resources[0]===resources[1]&&resources[0].getContentsSize()===26*1024*1024,'两页保留同一份资源');
+ check(both.size>=52*1024*1024&&both.size<53*1024*1024,'主文档和内嵌原件各保留一份共享资源，输出 '+both.size);
+ check(native.stats.bytes-mark<30*1024*1024,'原生共享资源只读一次，读取 '+(native.stats.bytes-mark));
+ document.documentElement.dataset.result='pass';
+}catch(e){out.textContent+='FAIL '+e.stack;document.documentElement.dataset.result='fail'}
+finally{Blob.prototype.arrayBuffer=read;native.restore()}
+</script>

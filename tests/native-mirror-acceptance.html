@@ -1,0 +1,95 @@
+<!doctype html><meta charset="utf-8"><title>本机镜像验收</title><pre id="result">启动</pre><script type="module">
+import {load,save,state,purgeTrashedDocument,withInkDatabase} from './data.js';
+import {startNativeMirror,restoreNativeMirror,flushNativeMirror,mirrorStatus,selectMirrorDirectory,exportNativeMirror} from './native-mirror.js';
+import {exportDelta,applyDelta,readBackup} from './backup.js';
+const out=document.querySelector('pre'),params=new URLSearchParams(location.search),run=params.get('run')||crypto.randomUUID(),phase=params.get('phase')||'write',key='qa-mirror-'+run;
+// A browser reload creates a fresh WebView JS runtime. A new isolated DB name simulates wiped WebView IDB.
+const dbName=key+'-'+phase,real=indexedDB,open=real.open.bind(real);
+Object.defineProperty(window,'indexedDB',{value:{open:(_,v)=>v?open(dbName,v):open(dbName)}});
+const dbs=[key+'-write',key+'-restore'],saved=JSON.parse(sessionStorage.getItem(key)||'{}');
+let h=saved.h||{head:'',files:[],clock:0,revision:0},files=saved.files||{},pending,breakWrite=false,folder='',exported='';
+const logs=saved.logs||[];
+const log=m=>{logs.push(m);out.textContent=logs.join('\n')},check=(ok,m)=>{if(!ok)throw Error(m);log('PASS '+m)};
+window.MoxuMirror={
+ listMirrorSnapshots:()=>JSON.stringify({...h,folder}),
+ beginMirrorSnapshot(name,size,head,revision,clock){if(h.head!==head)return '';pending={name,revision,clock,size,body:[]};return 'write'},
+ writeMirrorChunk(token,part){pending.body.push(part);return true},
+ commitMirrorSnapshot(token,sha256){
+  if(breakWrite){breakWrite=false;return false}
+  const {name,revision,clock,size,body}=pending;files[name]=body.join('');
+  if(name.startsWith('export-'))return true;
+  const rows=name.startsWith('base-')?[]:h.files.slice();rows.push({name,size,sha256});
+  h={head:name,revision,clock,files:rows,updated:Date.now()};return true;
+ },
+ cancelMirrorSnapshot(){pending=null},
+ readMirrorChunk(name,at,n){return btoa(atob(files[name]).slice(at,at+n))},
+ chooseMirrorDirectory(){setTimeout(()=>window.dispatchEvent(new CustomEvent('moxu-mirror-directory',{detail:{ok:true}})),5);folder='content://tree/qa';return true},
+ exportMirrorFile(name){exported=files[name];setTimeout(()=>window.dispatchEvent(new CustomEvent('moxu-mirror-export',{detail:{ok:true}})),5);return true}
+};
+try{
+ await load();const report=await startNativeMirror();
+ if(phase==='write'){
+  check(!report.recovered,'新建空数据库没有误恢复');
+  let p={id:'page',type:'blank',w:595,h:842,strokes:[]},doc={id:'doc',type:'note',name:'镜像测试',parent:null,pages:[p]};
+  const trash={id:'old',type:'note',name:'已删除',deleted:true,parent:null,pages:[{...p,id:'z',strokes:[]}]};
+  await save([doc,trash]);state.items.push(doc,trash);await flushNativeMirror();check(h.files.length===1&&h.head.startsWith('base-'),'首次提交生成可移植全量基线');
+  const gone={...trash,id:'gone',name:'移除的原文',pages:[{...p,id:'gone-page',strokes:[]}]};
+  await save(gone);state.items.push(gone);
+  const oldOps=(await exportDelta()).operations.filter(op=>op.docId==='gone'),sourceId=crypto.randomUUID(),sources=new Set([sourceId]);
+  window.MoxuAndroid={removeStoredPdf:id=>sources.delete(id)};
+  gone.type='pdf';gone.pdf={kind:'native-pdf',fileId:sourceId,type:'application/pdf',size:120};gone.pages[0].source=0;
+  await save(gone);await flushNativeMirror();
+  const oldHead=h.head;
+  breakWrite=true;await purgeTrashedDocument(gone.id);
+  let failed=false;try{await flushNativeMirror()}catch{failed=true}
+  check(failed&&h.head===oldHead&&sources.has(sourceId),'镜像提交失败时保留上一份镜像仍引用的 PDF');
+  await load();check(sources.has(sourceId),'重新加载后仍不提前清理镜像中的 PDF');
+  await flushNativeMirror();check(h.head!==oldHead&&!sources.has(sourceId),'新基线提交后清理已删除文件的专属 PDF');
+  doc=state.items.find(item=>item.id==='doc');p=doc.pages[0];
+  p.strokes.push({id:'ink',tool:'pen',points:[[3,9,.2,0],[12,14,.7,12]]});await save(doc,false,{page:p});
+  const before=await exportDelta(0);await flushNativeMirror();const after=await exportDelta(0);
+  check(h.files.length===2&&h.head.startsWith('delta-'),'日常书写只追加不可变增量');
+  check(after.operations.map(x=>x.opId).join()===before.operations.map(x=>x.opId).join(),'镜像不确认用户的增量日志');
+  check(!await restoreNativeMirror(),'非空数据库不会自动覆盖');
+  const previous=h.head;p.strokes[0].matrix=[1,0,0,1,4,8];await save(doc,false,{page:p});breakWrite=true;
+  let rejected=false;try{await flushNativeMirror()}catch{rejected=true}
+  check(rejected&&h.head===previous,'中断提交时保留上一份镜像');
+  await flushNativeMirror();check(h.files.length===3,'重试后仅提交一次笔迹移动');
+  sessionStorage.setItem(key,JSON.stringify({h,files,logs,oldOps}));
+  location.replace(location.pathname+'?run='+encodeURIComponent(run)+'&phase=restore');
+ }else{
+  check(report.recovered,'全新 IndexedDB 自动恢复原生镜像');
+  const doc=state.items.find(x=>x.id==='doc'),page=doc.pages[0];
+  check(page.strokes.length===1&&page.strokes[0].matrix[5]===8,'进程重启后笔迹原坐标、变换均保留');
+  check(state.items.find(x=>x.id==='old')?.deleted===true,'回收站文档未复活');
+  const incoming=await applyDelta({format:'moxu-delta-1',operations:saved.oldOps,attachments:{}});
+  check(!incoming.applied&&!state.items.some(x=>x.id==='gone'),'自动恢复镜像后旧同步包不会复活永久删除的文件');
+  const last=h.head,body=files[last];files[last]='Z'+body.slice(1);
+  let failed=false;try{await restoreNativeMirror({replace:true})}catch{failed=true}
+  check(failed&&doc===state.items.find(x=>x.id==='doc'),'损坏链不会替换当前笔记');files[last]=body;
+  await selectMirrorDirectory();check(!!mirrorStatus().folder,'系统目录授权完成');
+  for(const staging of [false,true]){
+   const controller=new AbortController(),previous=h.head;
+   let interrupted=false;
+   try{await exportNativeMirror({signal:controller.signal,onProgress:(bytes,total)=>{
+    if(bytes>0&&Boolean(total)===staging)controller.abort();
+   }})}catch(error){interrupted=error.name==='AbortError'}
+   check(interrupted&&!pending&&!exported&&h.head===previous,(staging?'暂存':'生成')+'阶段取消导出，私有镜像不变，不写外部目录');
+  }
+  const beforeExport=h.head;await exportNativeMirror();check(h.head===beforeExport,'系统导出独立于私有镜像');const portable=await readBackup(new Blob([Uint8Array.from(atob(exported),c=>c.charCodeAt(0))]));
+  check(portable.items.find(x=>x.id==='doc')?.pages[0].strokes[0].matrix[5]===8,'导出的 .moxu 文件可以完整恢复');
+  const revision=await withInkDatabase(({revision})=>revision),oldHead=h.head;
+  doc.name='确认期间的新笔记名';await save(doc);
+  let stale=false;
+  try{await restoreNativeMirror({replace:true,expectedRevision:revision})}catch(e){stale=e.message.includes('重新确认')}
+  check(stale&&state.items.find(x=>x.id==='doc').name===doc.name,'确认镜像恢复时的旧版本不能覆盖新修改');
+  await flushNativeMirror({baseline:true});check(h.files.length===1&&h.head.startsWith('base-'),'完整新基线提交后安全压缩历史');
+  stale=false;
+  try{await restoreNativeMirror({replace:true,expectedHead:oldHead})}catch(e){stale=e.message.includes('重新确认')}
+  check(stale,'镜像已经换版时需要重新确认');
+  const current=await withInkDatabase(({revision})=>revision);
+  check(await restoreNativeMirror({replace:true,expectedRevision:current,expectedHead:h.head}),'当前镜像确认后可以手动恢复');
+  log('ALL PASS');document.documentElement.dataset.result='pass';sessionStorage.removeItem(key);for(const n of dbs)real.deleteDatabase(n);
+ }
+}catch(e){log('FAIL '+(e.stack||e));document.documentElement.dataset.result='fail'}
+</script>

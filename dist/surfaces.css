@@ -1,0 +1,292 @@
+/* Shared interaction states. Large targets keep their layout bounds while their glyphs change. */
+button { -webkit-tap-highlight-color: transparent; }
+.primary { font-weight: 600; box-shadow: 0 2px 5px color-mix(in srgb,var(--solid) 15%,transparent); }
+.secondary { background: var(--paper); color: var(--accent); box-shadow: none; }
+:is(.shelfUtility,.shelfSide,.shelfTools,.actions,.dialogBody,#batchTools,dialog header) button:not(.cardOpen) {
+  transition: scale 180ms var(--spring),color 150ms ease,background-color 155ms ease,box-shadow 180ms ease;
+}
+:is(.shelfUtility,.shelfSide,.shelfTools,.actions,.dialogBody,#batchTools,dialog header) button:not(:disabled,.cardOpen):active {
+  scale: .965; transition-duration: 70ms;
+}
+.shelfSide button.active svg,.shelfCard input:checked::before { animation: glyphPop 245ms var(--spring); }
+@keyframes glyphPop { from { scale: .88; } 70% { scale: 1.06; } to { scale: 1; } }
+@keyframes revealTools { from { opacity: 0; translate: 0 -5px; } to { opacity: 1; translate: 0 0; } }
+#batchTools:not(:empty) { animation: revealTools 210ms var(--ease); }
+@media (hover:none) {
+  button:where(:not(.primary,.secondary,.active,.previewChoice,[aria-pressed=true])):hover { background: transparent; }
+  .primary:hover { background: var(--solid); }
+}
+
+/* A single moving thumb is shared by the library and the notebook and view pickers. */
+.seg,.editorMorePopover .moreSegments {
+  --track: color-mix(in srgb,var(--ink) 8%,transparent);
+  --thumb: white;
+  display: flex; padding: 3px; gap: 0; border-radius: 12px; background: var(--track);
+  position: relative; isolation: isolate;
+}
+.dark :is(.seg,.editorMorePopover .moreSegments) { --track: #ffffff16; --thumb: #51545d; }
+.seg::before,.editorMorePopover .moreSegments::before {
+  content: ""; position: absolute; top: 3px; bottom: 3px; left: 3px; width: calc(50% - 3px);
+  background: var(--thumb); border-radius: 9px; pointer-events: none; z-index: -1;
+  box-shadow: 0 2px 5px #151f301c,0 0 0 1px #131d2c07;
+  transition: transform 265ms var(--spring);
+}
+:is(.seg,.editorMorePopover .moreSegments):has(button:last-child[aria-pressed=true])::before { transform: translateX(100%); }
+.seg button,.editorMorePopover .moreSegments button {
+  border-radius: 9px; background: transparent; color: var(--muted); min-width: 0; box-shadow: none;
+}
+.seg button[aria-pressed=true],.editorMorePopover .moreSegments button[aria-pressed=true] {
+  color: var(--ink); background: transparent; font-weight: 650; box-shadow: none;
+}
+.seg button:focus-visible { outline-offset: -1px; }
+
+/* Dialog titles remain reachable during scrolling. Keep the page gallery's own virtual track. */
+#dialog {
+  --bottom-sheet: 0;
+  --inset: 22px;
+  width: min(452px,94vw);
+  max-width: calc(100vw - env(safe-area-inset-left) - env(safe-area-inset-right) - 20px);
+  max-height: min(89dvh,calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 24px));
+  border-radius: 25px;
+  overscroll-behavior: contain; scrollbar-width: thin;
+  box-shadow: 0 24px 80px #0e182d30,0 2px 8px #0c1c3612;
+  transform-origin: center;
+  overflow-wrap: anywhere;
+  scroll-padding: 72px 0 16px;
+}
+.dark #dialog { box-shadow: 0 25px 96px #0007,0 0 0 1px #ffffff12; }
+#dialog::backdrop { background: rgb(12 22 42 / 27%); }
+.dark #dialog::backdrop { background: rgb(0 0 0 / 52%); }
+#dialog > header {
+  position: sticky; top: 0; z-index: 3; display: flex; flex-wrap: wrap; gap: 10px;
+  padding: 16px var(--inset) 10px; background-color: var(--surface);
+}
+#dialog > header h2 {
+  flex: 1 1 0; min-width: 0; font-size: 20px; font-weight: 680; line-height: 1.4; letter-spacing: -.025em;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+}
+#dialog > header [data-act=close],.inkParamPopover header button {
+  width: 38px; height: 38px; min-height: 38px; flex: none; border-radius: 50%; color: var(--muted);
+  background-color: color-mix(in srgb,var(--ink) 7%,transparent);
+}
+#dialog > header [data-act=close] svg { width: 18px; height: 18px; stroke-width: 2.25; }
+#dialog > header .dialogNotice {
+  flex: 1 0 100%; padding: 9px 12px; color: var(--ink); background: var(--tint); font-size: 13px; border-radius: 12px;
+  max-height: 20vh; overflow: auto;
+}
+#dialog .dialogBody { padding: 4px var(--inset) var(--inset); }
+.dialogBody label { font-size: 14px; }
+.dialogBody .menu {
+  min-height: 46px; padding: 10px 12px; font-size: 15px; font-weight: 500; text-align: left; gap: 13px;
+  overflow-wrap: anywhere;
+}
+.dialogBody .menu svg { color: var(--accent); width: 20px; height: 20px; stroke-width: 1.8; }
+.dialogBody .menu:is([data-act=delete],[data-act=purge]),.dialogBody .danger { color: var(--danger); }
+.dialogBody .menu:is([data-act=delete],[data-act=purge]) svg { color: currentColor; }
+.dialogBody .foot { align-items: center; flex-wrap: wrap; }
+.dialogBody .foot button { min-height: 43px; padding-inline: 17px; font-weight: 600; border-radius: 14px; }
+.dialogBody :is(input:not([type]),input[type=text],input[type=number],select,textarea) { min-height: 42px; }
+#toast:not(.importError) {
+  background: color-mix(in srgb,var(--ink) 94%,transparent); color: var(--surface);
+  border-radius: 18px; padding: 11px 18px; font-size: 14px; font-weight: 500;
+  box-shadow: 0 6px 22px #08152b24; bottom: max(22px,env(safe-area-inset-bottom));
+  transition: opacity 150ms ease,transform 220ms var(--spring);
+}
+#dialog[open]:not([data-motion-state=closing]) ~ #toast { visibility: hidden; }
+#dialog:has(.pageBrowser) { width: min(760px,94vw); max-height: 92dvh; }
+#dialog:has(.pageBrowser) > header { flex-wrap: nowrap; padding: 14px 20px 12px; }
+#dialog:has(.circuitHeader) { width: min(630px,94vw); }
+@media (max-width:520px) {
+  #dialog:has(.pageBrowser) > header { gap: 5px; padding: 11px 9px 8px; }
+  #dialog:has(.pageBrowser) > header h2 { font-size: 15px; }
+}
+
+/* Keep the action reachable while selecting a custom size or photo. */
+#dialog[open]:has(#createForm) { display: flex; flex-direction: column; overflow: hidden; }
+#dialog:has(#createForm) > header { flex: none; }
+#dialog:has(#createForm) .dialogBody { display: flex; flex-direction: column; min-height: 0; padding: 0; }
+#createForm { display: flex; flex-direction: column; min-height: 0; }
+#createForm .createFields {
+  min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 2px var(--inset) 6px;
+  scrollbar-width: thin;
+}
+#createForm .createFields > label:first-child { margin-top: 0; }
+#createForm input#name { padding: 11px 14px; font-size: 16px; }
+#createForm .foot { flex: none; margin: 0; padding: 12px var(--inset) 18px; border-top: 1px solid var(--line); }
+#createForm .primary { width: 100%; min-height: 45px; font-size: 16px; border-radius: 15px; }
+.createTabs { margin-top: 17px; }
+.createTabs button { flex: 1; min-height: 34px; padding-block: 6px; }
+#createForm [hidden] { display: none; }
+/* Both choices share one grid cell, so the header and submit button stay put. */
+.createPanels { display: grid; grid-template-columns: minmax(0,1fr); }
+.createPanels > div { grid-area: 1 / 1; min-width: 0; align-self: start; }
+#createForm .createPanels > [hidden] { display: block; visibility: hidden; pointer-events: none; }
+#createForm [data-picker=coverStyle] .previewChoice { padding-block: 11px; }
+#createForm [data-picker] { gap: 7px; margin-top: 8px; }
+#dialog:not(:has(.pageBrowser)) .previewChoice {
+  border-radius: 14px; position: relative; color: var(--ink); box-shadow: none;
+  border: 1.5px solid transparent;
+}
+#dialog:not(:has(.pageBrowser)) .previewChoice.active {
+  background: var(--tint); color: var(--emphasis); border-color: var(--accent);
+  box-shadow: inset 0 0 0 .5px var(--accent); font-weight: 600;
+}
+#dialog:not(:has(.pageBrowser)) .previewChoice.active .sample { animation: glyphPop 220ms var(--spring); }
+#createForm .colorPicker { margin: 8px 0; }
+#createForm .previewChoice { padding: 7px 3px; font-size: 12px; }
+#createForm .photoChoice { color: var(--accent); }
+#dialog .colorPicker {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px; padding: 1px;
+}
+#dialog .colorPicker [data-swatch],#dialog .colorPicker input[type=color] {
+  display: grid; place-items: center; width: 38px; min-height: 38px; height: 38px;
+  padding: 0; flex: 0 1 38px; min-width: 28px; border-radius: 50%; background: transparent;
+}
+#dialog .colorPicker [data-swatch]::before {
+  content: ""; width: 26px; height: 26px; border-radius: 50%; background: var(--chip);
+  box-shadow: inset 0 0 0 1px #14203314;
+}
+#dialog .colorPicker [aria-pressed=true]::before {
+  outline: 2px solid var(--ink); outline-offset: 2px;
+  animation: glyphPop 230ms var(--spring);
+}
+#dialog .colorPicker input[type=color] {
+  background: conic-gradient(#ff4556,#fca342,#ffe363,#68ce86,#3cb6ff,#6060ff,#da62eb,#ff4556);
+  padding: 4px !important; max-width: 35px; height: 35px; min-height: 35px;
+}
+#dialog .colorPicker input[type=color]::-webkit-color-swatch { border: 2px solid var(--surface); }
+
+/* Inset groups keep settings scannable in both the browser and Android shell. */
+#dialog:has(.settingsList),#dialog:has(.settingsList) > header { background-color: var(--paper); }
+.settingsList { display: grid; gap: 19px; }
+.settingsList h3 { margin: 0 0 6px 12px; color: var(--muted); font-weight: 540; font-size: 13px; }
+.settingsGroup { border-radius: 17px; background: var(--surface); }
+.settingsList :is(button.menu,.settingToggle,a) {
+  display: flex; width: 100%; align-items: center; justify-content: flex-start; gap: 12px;
+  font-size: 15px; font-weight: 500; color: var(--ink); text-decoration: none;
+  margin: 0; min-height: 48px; padding: 10px 15px; position: relative; cursor: pointer;
+}
+.settingsGroup :is(a,button.menu)::after {
+  content: ""; width: 7px; height: 7px; flex: none; transform: rotate(45deg); border-top: 1.6px solid;
+  border-right: 1.6px solid; margin-left: auto; margin-right: 4px; color: var(--muted); opacity: .68;
+}
+.settingsGroup :is(.settingToggle,a) svg { color: var(--accent); flex: none; }
+.settingsGroup > * { position: relative; }
+.settingsGroup > :not(:first-child)::before {
+  content: ""; position: absolute; top: 0; right: 14px; left: 15px;
+  height: 1px; background: color-mix(in srgb,var(--ink) 9%,transparent);
+}
+.settingsGroup .settingColor { padding: 11px 14px; }
+.settingColor label { margin: 0 0 6px; color: var(--ink); font-size: 15px; }
+.settingsList .detail { text-align: center; }
+.settingToggle span { flex: 1; }
+:is(.settingToggle,.inkParamCheck) input[type=checkbox] {
+  position: relative; appearance: none; background: color-mix(in srgb,var(--muted) 32%,transparent);
+  padding: 0; width: 44px; height: 27px; flex: 0 0 44px; border-radius: 27px; margin: 0;
+  cursor: pointer; transition: background-color 190ms ease;
+}
+:is(.settingToggle,.inkParamCheck) input[type=checkbox]::after {
+  content: ""; position: absolute; top: 2px; left: 2px; width: 23px; height: 23px; border-radius: 50%;
+  background: white; box-shadow: 0 1px 4px #061e3342,0 0 0 1px #00000008;
+  transition: transform 225ms var(--spring);
+}
+:is(.settingToggle,.inkParamCheck) input[type=checkbox]:checked { background: var(--switch); }
+:is(.settingToggle,.inkParamCheck) input[type=checkbox]:checked::after { transform: translateX(17px); }
+
+/* No live blur on the writing viewport. All chrome stays outside the canvas transforms. */
+:root { --overlay-shadow: 0 4px 16px #1d365118,0 1px 3px #13223710; }
+:root.dark { --overlay-shadow: 0 5px 20px #0005; }
+.editorShell .editorTopline {
+  border-radius: 26px; border-color: color-mix(in srgb,var(--ink) 9%,transparent);
+  box-shadow: var(--overlay-shadow),inset 0 1px 0 #ffffff1a;
+}
+.editorShell .editorTopline .dockRight .iconbtn,
+.editorShell .editorTopline .dockLeft .iconbtn,
+.editorShell .editorTopline .inkDock .toolGroup button { border-radius: 50%; }
+.editorShell .editorTopline > .inkDock > .toolGroup { background: transparent; }
+.editorShell .editorTopline .toolGroup + .toolGroup { margin-left: 0; }
+.editorShell .editorTopline .inkDock .toolGroup + .toolGroup::before {
+  content: ""; height: 20px; width: 1px; background: var(--ed-seam); margin: 0 3px; flex: none;
+}
+.editorShell .editorTopline .iconbtn > svg { width: 21px; height: 21px; stroke-width: 1.75; }
+.editorShell .editorTopline .dockLeft .iconbtn,.editorShell .editorTopline .dockRight [data-act=editorMore] { color: var(--accent); }
+.editorShell .editorTopline .dockLeft .docTitleButton { font-weight: 600; border-radius: 15px; font-size: 15px; }
+.editorShell .editorTopline .inkDock .toolGroup .iconbtn:is(.active,[aria-pressed=true]) {
+  color: var(--accent); background-color: transparent; box-shadow: none; position: relative; isolation: isolate;
+}
+.editorShell .editorTopline .inkDock .toolGroup .iconbtn.active::before {
+  content: ""; position: absolute; inset: 4px; background: var(--tint); border-radius: 50%; z-index: -1;
+  animation: glyphPop 225ms var(--spring);
+}
+.editorShell .editorTopline .inkDock .iconbtn.active svg { stroke-width: 2; animation: glyphPop 220ms var(--spring); }
+.editorShell .editorTopline .inkDock :is([data-act=pens],[data-act=marker],[data-act=eraser])[aria-pressed=true]::after {
+  inset: auto auto 7px 50%; transform: translateX(-50%); border: 0; width: 4px; height: 4px; background: currentColor; border-radius: 50%;
+}
+.editorShell .inkDock .inkSwatch::before { width: 19px; height: 19px; transition: box-shadow 160ms ease,background-color 160ms ease; }
+.editorShell .inkDock .inkSwatch[aria-pressed=true]::before { box-shadow: 0 0 0 2px var(--surface),0 0 0 4px var(--swatch); }
+.dark .editorShell .inkDock .inkSwatch[aria-pressed=true]::before { box-shadow: 0 0 0 2px var(--surface),0 0 0 4px color-mix(in srgb,var(--swatch) 61%,white); }
+.editorShell .dockLeft [data-editor-saved][data-error] { color: var(--danger); white-space: normal; font-size: 13px; }
+.editorShell .pageChip .pageCounter { min-height: 40px; min-width: 78px; font-size: 14px; font-weight: 560; border-radius: 25px; }
+.editorShell .focusRestore { border-radius: 50%; color: var(--accent); }
+.editorMorePopover,.inkParamPopover {
+  --menu-ink: var(--ink); --menu-icon: var(--accent); --menu-muted: var(--muted);
+  border-radius: 22px; box-shadow: 0 12px 36px #142d4e23,0 1px 4px #16253b14;
+}
+.dark .editorMorePopover,.dark .inkParamPopover { --menu-icon: var(--accent); box-shadow: 0 12px 40px #0005; }
+.editorMorePopover .moreBody { padding: 7px; }
+.editorMorePopover .moreRow { min-height: 44px; border-radius: 13px; }
+.editorMorePopover .moreSwitch { flex-basis: 36px; height: 22px; background: color-mix(in srgb,var(--muted) 36%,transparent); }
+.editorMorePopover .moreSwitch::after { top: 2px; left: 2px; width: 18px; height: 18px; transition: translate 220ms var(--spring); }
+.editorMorePopover [aria-checked=true] > .moreSwitch { background: var(--switch); }
+.editorMorePopover [aria-checked=true] > .moreSwitch::after { translate: 14px 0; }
+.inkParamPopover { width: min(322px,calc(100vw - 18px)); padding: 16px; }
+.inkParamPopover h2 { font-size: 17px; }
+.inkParamKinds button { font-size: 14px; min-height: 35px; border-radius: 8px; }
+.inkParamColors button,.inkParamColors label { width: 36px; height: 36px; flex-basis: 36px; }
+.inkParamColors button::before { width: 21px; height: 21px; }
+.inkParamCheck,.inkParamRange { font-size: 14px; }
+.inkParamPreview { background: white; }
+.dark .inkParamPopover[data-ink-params=eraser] .inkParamSample { border-color: #28313d; }
+.inkParamPopover footer button { min-height: 38px; color: var(--accent); }
+
+@media (max-width:680px) {
+  .editorShell .editorTopline { border-radius: 20px; }
+  .editorShell .editorTopline > .inkDock { mask-image: linear-gradient(to right,transparent,black 5px,black calc(100% - 5px),transparent); }
+}
+@media (max-width:600px) {
+  #dialog:not(:has(.pageBrowser)) {
+    --bottom-sheet: 1;
+    --inset: 19px;
+    margin: auto auto 0; inset: auto 0 0;
+    width: 100%; max-width: 100%; max-height: min(92dvh,calc(100dvh - env(safe-area-inset-top) - 8px));
+    padding-bottom: env(safe-area-inset-bottom); border-radius: 26px 26px 0 0;
+    transform-origin: bottom center;
+  }
+  .dialogBody .menu { min-height: 49px; }
+  #dialog > header { padding-top: 14px; }
+  #dialog > header h2 { font-size: 19px; }
+  .settingsList { gap: 15px; }
+  #dialog .colorPicker [data-swatch] { flex: 1; }
+  .settingsGroup .settingColor { padding-inline: 10px; }
+  .settingColor label { padding-left: 4px; }
+}
+@media (max-height:490px) {
+  #dialog > header { padding-block: 6px; }
+  #dialog > header h2 { font-size: 17px; }
+  #createForm .foot { padding-block: 7px; }
+  #createForm .primary { min-height: 41px; }
+  .inkParamPopover { padding: 12px; }
+  .inkParamPopover form { gap: 6px; }
+}
+@media (prefers-reduced-motion:reduce) {
+  *,*::before,*::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+  button:not(:disabled):active { scale: 1 !important; }
+}
+@media (forced-colors:active) {
+  :is(.settingToggle,.inkParamCheck,.selectCard) input[type=checkbox] { appearance: auto; }
+  :is(.settingToggle,.inkParamCheck,.selectCard) input[type=checkbox]::after,
+  .selectCard input:checked::before { display: none; }
+  button[aria-pressed=true],button[aria-current=page] { outline: 2px solid Highlight; outline-offset: -3px; }
+  #dialog .colorPicker [data-swatch]::before,.inkParamColors button::before,.inkSwatch::before { forced-color-adjust: none; }
+}
+

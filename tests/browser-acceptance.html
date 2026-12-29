@@ -1,0 +1,258 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>墨序笔记 · 浏览器集成验收</title><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font:16px system-ui}li{padding:.3em}pre{white-space:pre-wrap}iframe{width:95%;height:460px;border:1px solid #bbb}</style><h1>墨序笔记浏览器验收</h1><button id="start">运行集成验收</button><div id="panes"></div><ol id="out"></ol>
+<script type="module">
+const q=s=>document.querySelector(s), delay=ms=>new Promise(r=>setTimeout(r,ms));
+const check=(value,msg)=>{if(!value)throw Error(msg)};
+const wait=async(fn,ms=6500)=>{let until=performance.now()+ms;while(performance.now()<until){if(await fn())return;await delay(35)}throw Error('等待超时 '+String(fn).slice(0,115))};
+const id='moxu-qa-'+crypto.randomUUID();
+const appBase=new URL(location.pathname.includes('/tests/')?'../dist/':'./',location.href);
+async function request(r){return new Promise((y,n)=>{r.onsuccess=()=>y(r.result);r.onerror=()=>n(r.error)})}
+async function createDevice(suffix,seed){
+ const dbName=id+suffix;
+ if(seed){
+  const op=indexedDB.open(dbName,3);
+  op.onupgradeneeded=()=>{const db=op.result;db.createObjectStore('prefs');db.createObjectStore('files',{keyPath:'id'});db.createObjectStore('pages',{keyPath:['doc','page']});db.createObjectStore('attachments',{keyPath:'id'});db.createObjectStore('journal')};
+  const db=await request(op),tx=db.transaction(['files','pages'],'readwrite');
+  tx.objectStore('files').put({id:'fixture',name:'墨序验收',parent:null,type:'note',updated:Date.now(),pageIds:['p1','p2']});
+  for(const [i,p] of ['p1','p2'].entries())tx.objectStore('pages').put({doc:'fixture',page:p,data:{id:p,type:'blank',w:595,h:842,strokes:i?[]:[{tool:'pencil',color:'#222222',w:4,points:[[22,25,.4],[62,28,.55]]}]}});
+  await new Promise((y,n)=>{tx.oncomplete=y;tx.onabort=n});db.close();
+ }
+ const frame=document.createElement('iframe'),html=await (await fetch(new URL('index.html',appBase))).text();
+ // Run both application instances on separate disposable IndexedDB databases.
+ frame.srcdoc=html.replace('<head>','<head><base href="'+appBase+'"><script>if(navigator.serviceWorker)navigator.serviceWorker.register=()=>Promise.reject(new Error("offline worker separately tested"));const qaOpen=indexedDB.open.bind(indexedDB);indexedDB.open=(name,...args)=>qaOpen(name==="moxu-notebook-local"?'+JSON.stringify(dbName)+':name,...args); window.qaImport=p=>import(p); window.qaErrors=[];window.addEventListener("error",e=>qaErrors.push(e.message)); window.addEventListener("unhandledrejection",e=>qaErrors.push(String(e.reason)));<\/script>');
+ q('#panes').append(frame);await wait(()=>frame.contentDocument?.querySelector('#total'),14000);
+ return {win:frame.contentWindow,dom:frame.contentDocument,mod:n=>frame.contentWindow.qaImport('./'+n+'.js'),dbName};
+}
+q('#start').onclick=async()=>{
+ const listing=q('#out');q('#start').disabled=true;listing.replaceChildren();
+ let good=0,bad=0;async function test(label,fn){const row=document.createElement('li');listing.append(row);row.textContent='运行中 '+label;try{const note=await fn();row.textContent='通过 · '+label+(note?' · '+note:'');good++}catch(e){bad++;row.textContent='失败 · '+label+' · '+(e?.stack||e).toString().slice(0,650)}}
+ let A,data,n,p,canvas,pt,legacyId;
+ await test('版本 3 数据库升级、原有铅笔仍可读取',async()=>{
+ A=await createDevice('a',true);data=await A.mod('data');n=data.item('fixture');
+ check(n.pages.length===2&&n.pages[0].id==='p1'&&!n.pages[0].strokes,'书架未保留旧页索引或提前读取正文');
+ const db=await request(indexedDB.open(A.dbName));
+ const {data:original}=await request(db.transaction('pages').objectStore('pages').get(['fixture','p1']));
+ check(original.strokes.length===1&&original.strokes[0].points[0].length===3,'旧笔迹发生变化');legacyId=original.strokes[0].id;
+ check(db.version===4&&db.objectStoreNames.contains('oplog')&&legacyId,'迁移未完成');db.close();
+ });
+ await test('原页面打开并显示笔迹；笔尖经真实采样提交、预测点丢弃',async()=>{
+ A.dom.querySelector('[data-open="fixture"]').click();
+ await wait(()=>A.dom.querySelector('#wetInk')?.onpointerdown&&A.dom.querySelector('#ink')?.width>300);await delay(150);
+ p=n.pages[0];
+ check(p.strokes.length===1&&p.strokes[0].id===legacyId&&p.strokes[0].points[0].length===3,'打开笔记后旧笔迹或 ID 发生变化');
+ canvas=A.dom.querySelector('#wetInk');
+ canvas.setPointerCapture=()=>{};canvas.releasePointerCapture=()=>{};
+ pt=(type,dx,dy,time,pr=.55,options={})=>{
+  const dry=A.dom.querySelector('#ink'),m=dry.getContext('2d').getTransform(),dpr=dry.width/dry.clientWidth,box=canvas.getBoundingClientRect();
+  const x=box.left+(m.a*(210-p.w/2)+m.e)/dpr,y=box.top+(m.d*95+m.f)/dpr;
+  const kind=options.kind||'pen',hover=options.hover||type==='enter'||type==='leave';
+  const ev=new A.win.PointerEvent('pointer'+type,{bubbles:true,cancelable:true,pointerId:kind==='touch'?73:74,pointerType:kind,isPrimary:true,clientX:x+dx,clientY:y+dy,tiltX:options.tiltX??42,tiltY:options.tiltY??-14,width:options.width??1,height:options.height??1,pressure:hover?0:pr,button:type==='move'||hover?-1:0,buttons:hover||type==='up'||type==='cancel'?0:1});
+  Object.defineProperty(ev,'timeStamp',{value:time});
+  if(options.predicted)Object.defineProperty(ev,'getPredictedEvents',{value:()=>[new A.win.PointerEvent('pointermove',{pointerType:'pen',clientX:x+200,clientY:y+90,pressure:.6})]});
+  canvas.dispatchEvent(ev);
+ };
+ const startCount=p.strokes.length,wet=canvas.getContext('2d'),countWet=()=>wet.getImageData(0,0,canvas.width,canvas.height).data.some((v,i)=>i%4===3&&v>0);
+ check(!data.state.penOnly&&!data.state.penInputConfigured&&data.state.finger,'新装默认指写状态错误');
+ for(const [width,height] of [[21,20],[20,21]]){
+  const palm={kind:'touch',width,height};
+  pt('down',0,0,65,.5,palm);pt('move',28,8,72,.5,palm);await delay(35);
+  check(!countWet(),'大接触点留下湿墨 '+width+'×'+height);pt('up',28,8,78,0,palm);
+ }
+ check(p.strokes.length===startCount,'大接触点进入干墨');
+ const finger={kind:'touch',width:7,height:8};
+ pt('down',0,0,88,.5,finger);pt('move',25,3,94,.5,finger);await wait(()=>countWet());
+ pt('enter',30,5,100);pt('move',31,5,102,0,{hover:true});
+ await wait(()=>!countWet()&&data.state.penOnly&&data.state.penInputConfigured&&!A.dom.querySelector('.penHoverRing').hidden);
+ pt('up',25,3,105,0,finger);check(p.strokes.length===startCount,'触控笔悬停未丢弃在途手指墨迹');
+ pt('down',0,0,200,.2);pt('move',5,2,208,.8,{predicted:true});pt('move',24,12,217,.7,{predicted:true});pt('up',24,12,220,0);
+ if(p.strokes.length!==2)throw Error('输入后 '+p.strokes.length+' 笔，所有页 '+n.pages.map(pg=>pg.strokes.length)+'，画布 '+canvas.width+'x'+canvas.height+'，会话异常 '+A.win.qaErrors+'，'+A.dom.querySelector('#toast').textContent);const s=p.strokes.at(-1),points=s.points;
+ check(points.length>=3&&points.every(t=>t.length===6&&t.every(Number.isFinite)&&t[4]===42&&t[5]===-14),'缺少带倾角的六列采样');
+ check(points[0][3]===0&&points.at(-1)[3]<=21,'预测点进入干墨或时间基准错误');
+ check(Math.abs(points[1][2]-.41)<.015,'EMA 值 '+points[1][2]+' 预期 0.41');check(s.id&&s.id!==legacyId,'ID 错误');
+ });
+ await test('取消及停顿后拖动，能固化为矢量直线',async()=>{
+ pt('down',0,40,400);pt('move',40,44,414);pt('cancel',45,44,421,0);await delay(60);check(p.strokes.length===2,'取消错误提交');
+ pt('down',-40,19,520);for(let i=1;i<=12;i++)pt('move',-40+i*6,19+i*.15,520+6*i);
+ await delay(430);pt('move',60,23,1010);pt('up',60,23,1015,0);await wait(()=>p.strokes.length===3);
+ const s=p.strokes.at(-1);check(s.tool==='line'||s.kind==='line'||s.shape==='line','实际 '+s.tool+' / '+s.kind);
+ });
+ await test('编辑器入口撤销、重做',async()=>{
+ const ed=await A.mod('editor'),prev=p.strokes.at(-1).id;await ed.editorAction('undo');check(p.strokes.length===2,'撤销未生效');
+ await ed.editorAction('redo');check(p.strokes.length===3&&p.strokes.at(-1).id===prev,'重做丢失原 id');
+ });
+ await test('真实 Canvas 像素验证半透明铅笔沿线无累色',async()=>{
+ const {stroke}=await A.mod('draw'),el=A.dom.createElement('canvas');el.width=220;el.height=80;
+ const ctx=el.getContext('2d'),points=Array.from({length:16},(_,i)=>[15+i*12,38,.7,i*8]);
+ stroke(ctx,{tool:'pencil',w:6,color:'#101010',points});const alpha=[...Array(115)].map((_,i)=>ctx.getImageData(45+i,38,1,1).data[3]);
+ check(Math.min(...alpha)>120&&Math.max(...alpha)-Math.min(...alpha)<=2,'接点灰度 '+Math.min(...alpha)+'~'+Math.max(...alpha));return '中心线 alpha '+alpha[0]+'/255';
+ });
+ await test('真实 PDF 荧光笔叠在深色线条上仍保持深色',async()=>{
+ const {exportPdf,withPdf}=await A.mod('pdf'),original={id:'v',name:'验收',type:'note',pages:[{id:'pdf',type:'blank',w:100,h:100,strokes:[{tool:'ball',color:'#000000',w:10,points:[[45,15,.5,0],[45,85,.5,30]]},{tool:'marker',color:'#ffff00',w:18,points:[[16,50,.5,0],[85,50,.5,24]]}]}]};
+ const blob=await exportPdf(original);return withPdf({pdf:blob},async(document)=>{
+ const page=await document.getPage(1),viewport=page.getViewport({scale:2}),c=A.dom.createElement('canvas');c.width=200;c.height=200;
+ const ctx=c.getContext('2d',{willReadFrequently:true});await page.render({canvasContext:ctx,viewport}).promise;
+ const dark=ctx.getImageData(90,100,1,1).data,yellow=ctx.getImageData(130,100,1,1).data;
+ check(Math.max(...dark.slice(0,3))<25&&yellow[0]>yellow[2]+15,'交点 '+dark+' 空白处 '+yellow);return blob.size+' 字节';
+ });
+ });
+ await test('旧索引的跨页文字定位',async()=>{
+  const p2=n.pages[1];p2.ocr=[{text:'VECTOR NOTEBOOK',box:[40,50,240,95],source:'print',breakAfter:true}];await data.save(n,false,{page:p2});
+  const search=await A.mod('document-search'),hits=await search.searchPage(n,p2,'NOTEBOOK',true);
+  check(hits[0]?.boxes[0]?.length===4,'旧索引无法定位');
+ });
+ await test('真实 MediaRecorder 编码、暂停续录、笔迹关联和回放进度',async()=>{
+  const ed=await A.mod('editor'),ac=new A.win.AudioContext(),osc=ac.createOscillator(),dest=ac.createMediaStreamDestination();osc.connect(dest);osc.start();
+  const media=A.win.navigator.mediaDevices;
+  const old=media.getUserMedia, OriginalAudio=A.win.Audio,feedback=[];let player;
+  A.win.Audio=class extends OriginalAudio{constructor(){super();player=this;this.addEventListener('error',()=>feedback.push('media-error '+this.error?.message))}
+  play(){feedback.push('play '+this.currentTime);return super.play().catch(e=>{feedback.push(e.message);throw e})}};
+  try{
+   media.getUserMedia=async()=>dest.stream;
+   const mic=A.dom.querySelector('.primaryEditor .dockRight [data-act=audioInk]');check(mic&&!mic.hasAttribute('data-recording'),'空闲麦克风误显示为录音中');
+   await ed.editorAction('audioInk');const control=k=>A.dom.querySelector('[data-audio="'+k+'"]');
+   control('record').click();await wait(()=>!control('pause').hidden);await delay(240);
+   pt('down',22,60,1800);pt('move',42,65,1810);pt('up',42,65,1815);const linked=p.strokes.at(-1);
+   check(linked.audioId&&linked.audioOffsetMs>0,'笔迹未绑定录音');
+   control('pause').click();await wait(()=>control('pause').textContent.includes('继续'));
+   pt('down',0,80,1930);pt('up',0,80,1935);check(!p.strokes.at(-1).audioId,'暂停时仍关联笔迹');
+   control('pause').click();await delay(430);control('stop').click();await wait(()=>p.recordings?.length);
+   const clip=p.recordings.at(-1);check(clip.audioId===linked.audioId&&clip.blob.size>0&&clip.durationMs>=500,'录音附件无效');
+   await wait(()=>!control('replay').hidden);control('replay').click();await wait(()=>!control('seek').hidden);const count=p.strokes.length;
+   await delay(80);
+   const dry=A.dom.querySelector('#ink'),matrix=dry.getContext('2d').getTransform(),dpr=dry.width/dry.clientWidth,box=canvas.getBoundingClientRect();
+   const [hx,hy]=linked.points[Math.floor(linked.points.length/2)];
+   const tx=box.left+(matrix.a*(hx-p.w/2)+matrix.e)/dpr,ty=box.top+(matrix.d*hy+matrix.f)/dpr;
+   for(const phase of ['down','up'])canvas.dispatchEvent(new A.win.PointerEvent('pointer'+phase,{pointerId:99,pointerType:'pen',isPrimary:true,buttons:phase==='down'?1:0,button:0,pressure:.5,clientX:tx,clientY:ty,bubbles:true}));
+   try{await wait(()=>control('seek').valueAsNumber>=linked.audioOffsetMs-100,2500)}catch{
+    const draw=await A.mod('draw'),erase=await A.mod('stroke-eraser'),near=draw.queryPageInk(p,[hx-5,hy-5,hx+5,hy+5]).includes(linked);
+    throw Error(JSON.stringify({expected:linked.audioOffsetMs,slider:control('seek').value,cur:player?.currentTime,ready:player?.readyState,seekRange:player?.seekable?.length?player.seekable.end(0):null,recorded:clip.durationMs,screen:[tx,ty],stage:[box.x,box.y,box.width,box.height],matrix:[matrix.a,matrix.e,matrix.f],logical:[hx,hy],near,hit:erase.hitStroke(linked,[hx,hy],[hx,hy],7),feedback,toast:A.dom.querySelector('#toast').textContent}));
+   }
+   check(count===p.strokes.length&&control('seek').valueAsNumber>=linked.audioOffsetMs-100,'点击笔迹没有定位回放 '+control('seek').value);
+   return clip.mimeType+' · '+clip.blob.size+' 字节';
+  }finally{
+   const replay=A.dom.querySelector('[data-audio="replay"]');if(replay?.getAttribute('aria-pressed')==='true')replay.click();
+   media.getUserMedia=old;A.win.Audio=OriginalAudio;osc.stop();await ac.close();
+  }
+ });
+ await test('悬停圆环、笔优先拒绝手掌、真实合并样本和取消清屏',async()=>{
+  const count=p.strokes.length,wet=A.dom.querySelector('#wetInk'),dry=A.dom.querySelector('#ink'),m=dry.getContext('2d').getTransform(),box=wet.getBoundingClientRect(),dpr=dry.width/dry.clientWidth;
+  const x=box.left+(m.e+m.a*(160-p.w/2))/dpr,y=box.top+(m.f+m.d*75)/dpr;
+  function fire(type,pointerType,buttons,dx=0,opts={}){
+   const e=new A.win.PointerEvent('pointer'+type,{bubbles:true,pointerType,pointerId:pointerType==='pen'?90:91,isPrimary:true,clientX:x+dx,clientY:y,buttons,button:type==='move'?-1:0,pressure:buttons ? .7 : 0});
+   for(const [key,fn] of Object.entries(opts))Object.defineProperty(e,key,{value:fn});
+   wet.dispatchEvent(e);
+  }
+  fire('move','pen',0);check(!A.dom.querySelector('.penHoverRing').hidden,'悬停光标未显示');
+  fire('down','touch',1);fire('move','touch',1,20);fire('up','touch',0,20);check(p.strokes.length===count,'手掌误落墨');
+  fire('down','pen',1);fire('move','pen',1,50);await delay(40);
+  const hasInk=()=>wet.getContext('2d').getImageData(0,0,wet.width,wet.height).data.some((v,i)=>i%4===3&&v>0);
+  await wait(hasInk,3500);fire('cancel','pen',0,50);await delay(50);check(!hasInk()&&p.strokes.length===count,'取消产生干墨或残影');
+  fire('down','pen',1);const samples=[10,20,30].map(dx=>new A.win.PointerEvent('pointermove',{pointerType:'pen',clientX:x+dx,clientY:y,pressure:.6,buttons:1}));
+  fire('move','pen',1,40,{getCoalescedEvents:()=>samples});fire('up','pen',0,40);
+  check(p.strokes.at(-1).points.length>=5,'丢弃了真实合并事件');
+ });
+ await test('同一指针事件内落墨，回折不叠加透明度，长笔身仅更新末端脏区',async()=>{
+  const startCount=p.strokes.length,wet=A.dom.querySelector('#wetInk'),ctx=wet.getContext('2d');
+  const dry=A.dom.querySelector('#ink'),m=dry.getContext('2d').getTransform(),dpr=dry.width/dry.clientWidth;
+  const cut=Math.floor(m.e+m.a*(210-p.w/2)+50*dpr),read=()=>ctx.getImageData(0,0,cut,wet.height).data;
+  const marker=A.dom.querySelector('.inkDock [data-act=marker]');if(marker.getAttribute('aria-pressed')!=='true')marker.click();
+  const native=ctx.clearRect,dirty=[];ctx.clearRect=function(...rect){dirty.push(rect);return native.apply(this,rect)};
+  try{
+   pt('down',0,0,3000);
+   for(let i=1;i<=165;i++)pt('move',i,18*Math.sin(i*.1),3000+i*4);
+   const prefix=read();check(prefix.some((v,i)=>i%4===3&&v===255),'pointermove 返回时尚未画出湿墨');
+   const opacity=Number(A.win.getComputedStyle(wet).opacity);
+   check(Math.abs(opacity-.3)<.01,'荧光笔不再是单次 30% 合成');
+   dirty.length=0;
+   for(let i=166;i<=305;i++)pt('move',i,18*Math.sin(i*.1),3000+i*4);
+   const next=read();check(next.every((v,i)=>v===prefix[i]),'稳定笔身的像素发生改变');
+   const max=Math.max(...dirty.map(r=>r[2]/dpr));check(max>24&&max<100,'非局部重绘宽度 '+max);
+   for(let i=304;i>=260;i--)pt('move',i,18*Math.sin(i*.1),5000+(304-i)*4);
+   check(Number(A.win.getComputedStyle(wet).opacity)===opacity,'自相交处重复合成');
+   pt('cancel',260,0,5300);check(startCount===p.strokes.length&&!ctx.getImageData(0,0,wet.width,wet.height).data.some((v,i)=>i%4===3&&v),'取消后保留了历史像素');
+   return '最大末端重绘 '+max.toFixed(1)+' CSS px';
+  }finally{ctx.clearRect=native;A.dom.querySelector('.inkDock [data-act=pens]')?.click()}
+ });
+ await test('在编辑器搜索历史图片识别文字',async()=>{
+  const ed=await A.mod('editor'),root=A.dom;
+  await ed.editorAction('noteSearch');root.querySelector('#noteQuery').value='VECTOR';root.querySelector('#noteSearchForm').requestSubmit();await wait(()=>root.querySelector('.searchResults')?.textContent.includes('第 2 页'));
+ });
+
+ await test('首笔自动持久化，手动恢复手写后再落笔仍使用已选模式',async()=>{
+  const editor=await A.mod('editor'),db=await request(indexedDB.open(A.dbName));
+  const pref=()=>request(db.transaction('prefs').objectStore('prefs').get('user'));
+  try{
+   check(data.state.penOnly&&data.state.penInputConfigured,'首笔未切换仅触控笔');
+   await wait(async()=>{const saved=await pref();return saved.penOnly&&saved.penInputConfigured});
+   if(A.dom.querySelector('.noteSearchPane:not([hidden])'))await editor.editorAction('noteSearch');
+   await editor.editorAction('page-0');await wait(()=>A.dom.querySelector('#wetInk')?.onpointerdown);await delay(250);
+   canvas=A.dom.querySelector('#wetInk');canvas.setPointerCapture=()=>{};canvas.releasePointerCapture=()=>{};
+   const finger={kind:'touch',width:8,height:8};
+   const ctx=A.dom.querySelector('#ink').getContext('2d'),before=ctx.getTransform(),count=p.strokes.length;
+   pt('down',0,0,5200,.5,finger);pt('move',0,-34,5208,.5,finger);pt('up',0,-34,5215,0,finger);
+   await wait(()=>Math.abs(ctx.getTransform().f-before.f)>10);check(p.strokes.length===count,'笔锁状态的手指拖移写入页面');
+   await editor.editorAction('penOnly');pt('move',22,25,5480,0,{hover:true});pt('down',22,25,5500);pt('cancel',22,25,5501);
+   const saved=await pref();check(!saved.penOnly&&saved.penInputConfigured&&!data.state.penOnly,'手动选择被随后悬停或落笔覆盖');
+   const {penPriorityMs}=await A.mod('pen-input');await delay(penPriorityMs+100);
+   const boundary={kind:'touch',width:20,height:20};
+   pt('down',5,18,8850,.5,boundary);pt('move',27,19,8858,.5,boundary);pt('up',31,21,8865,0,boundary);
+   check(p.strokes.length===count+1&&p.strokes.at(-1).tool==='pen','解锁后的 20×20 接触没有写入');
+   await editor.editorAction('penOnly');
+  }finally{db.close()}
+ });
+ await test('隐藏锁定层可直接创建遮盖；手指和笔点按切换，拖动和长按操作分离',async()=>{
+  const ed=await A.mod('editor');if(A.dom.querySelector('.noteSearchPane:not([hidden])'))await ed.editorAction('noteSearch');await ed.editorAction('page-0');
+  await wait(()=>A.dom.querySelector('#wetInk')?.onpointerdown);await delay(260);
+  canvas=A.dom.querySelector('#wetInk');canvas.setPointerCapture=()=>{};
+  const dry=A.dom.querySelector('#ink'),ctx=dry.getContext('2d');
+  const xy=(x,y)=>{const m=ctx.getTransform(),ratio=dry.width/dry.clientWidth,r=canvas.getBoundingClientRect();return [r.left+(m.a*(x-p.w/2)+m.e)/ratio,r.top+(m.d*y+m.f)/ratio]};
+  const fire=(type,kind,x,y,width=1,height=1)=>{
+   const [clientX,clientY]=xy(x,y);
+   canvas.dispatchEvent(new A.win.PointerEvent('pointer'+type,{pointerType:kind,pointerId:111,bubbles:true,button:type==='move'?-1:0,buttons:type==='up'?0:1,pressure:.6,clientX,clientY,width,height}));
+  };
+  const pixel=()=>{const m=ctx.getTransform();return ctx.getImageData(Math.round(m.e+m.a*(275-p.w/2)),Math.round(m.f+m.d*147),1,1).data[0]};
+  p.layers={...p.layers,masks:{locked:true,visible:false}};
+  await ed.editorAction('mask');fire('down','pen',250,130);fire('move','pen',302,168);fire('up','pen',302,168);
+  const mask=p.strokes.at(-1);check(mask?.tool==='mask'&&p.layers?.masks?.visible!==false&&!p.layers?.masks?.locked,'未恢复遮盖图层');
+  await wait(()=>pixel()<90);
+  await ed.editorAction('tool-pen');const count=p.strokes.length;
+  for(const [tool,channel,width,expected] of [['tool-pen','touch',24,false],['tool-pen','pen',8,true],['hand','pen',8,false],['hand','touch',8,true],['tool-pen','touch',8,false]]){
+   await ed.editorAction(tool);
+   fire('down',channel,275,147,width);fire('up',channel,275,147,width);
+   await wait(()=>expected?pixel()>180:pixel()<90);
+   check(p.strokes.length===count,tool+' / '+channel+' 点按遮盖产生额外笔迹');
+  }
+  fire('down','pen',275,147);fire('move','pen',313,172);fire('up','pen',315,174);
+  check(p.strokes.length===count+1&&p.strokes.at(-1).tool==='pen','穿过遮盖的拖动没有保留');
+  const keep=()=>p.strokes.filter(s=>s.id!==mask.id).map(s=>[s.id,s.tool,s.points,s.matrix]),others=JSON.stringify(keep()),order=p.strokes.map(s=>s.id);
+  fire('down','touch',266,154,8,8);await wait(()=>A.dom.querySelector('#dialog[open] [data-mask-delete]'));
+  fire('up','touch',266,154);check(p.strokes.includes(mask),'长按即删除');
+  A.dom.querySelector('[data-mask-delete]').click();await wait(()=>!p.strokes.includes(mask));
+  check(JSON.stringify(keep())===others,'删除遮盖误改其它笔迹或顺序');await ed.editorAction('undo');
+  check(JSON.stringify(p.strokes.map(s=>s.id))===JSON.stringify(order)&&JSON.stringify(keep())===others,'撤销未按原层次恢复遮盖与其它笔迹');
+ });
+
+ await test('有限纸在两轴保留可见边缘，锁定时滚轮、拖拽及双指均保持坐标',async()=>{
+  const ed=await A.mod('editor'),dom=A.dom,wet=dom.querySelector('#wetInk'),dry=dom.querySelector('#ink');
+  const frame=()=>new Promise(r=>A.win.requestAnimationFrame(()=>A.win.requestAnimationFrame(r)));
+  const scale=dry.width/dry.clientWidth,read=()=>{const m=dry.getContext('2d').getTransform();return [m.e/scale,m.f/scale,m.a/scale]};
+  const wheel=(dx,dy,zoom=false)=>wet.dispatchEvent(new A.win.WheelEvent('wheel',{deltaX:dx,deltaY:dy,ctrlKey:zoom,bubbles:true,cancelable:true,clientX:200,clientY:160}));
+  await ed.editorAction('fit');await frame();
+  wheel(80000,-80000);await frame();
+  const [x,y,z]=read(),pw=p.w*z,ph=p.h*z,vw=wet.clientWidth,vh=wet.clientHeight;
+  const vx=Math.min(vw,x+pw/2)-Math.max(0,x-pw/2),vy=Math.min(vh,y+ph)-Math.max(0,y);
+  check(Math.abs(vx-Math.min(140,pw*.35,vw))<1&&Math.abs(vy-Math.min(140,ph*.35,vh))<1,'纸面可见宽高 '+vx+'/'+vy);
+  await ed.editorAction('editorMore');dom.querySelector('[data-menu-open=view]').click();
+  dom.querySelector('[data-menu-toggle=canvasLock]').click();await wait(()=>n.canvasPositionLocked===true);
+  dom.dispatchEvent(new A.win.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+  dom.dispatchEvent(new A.win.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+  const original=read();wheel(-120,160);wheel(0,-75,true);
+  const fire=(type,id,clientX,clientY)=>wet.dispatchEvent(new A.win.PointerEvent('pointer'+type,{pointerType:'touch',pointerId:id,clientX,clientY,button:type==='move'?-1:0,buttons:type==='up'?0:1,width:6,height:6,bubbles:true,cancelable:true}));
+  fire('down',1001,193,180);fire('move',1001,60,90);fire('down',1002,274,80);
+  fire('move',1002,470,280);fire('up',1002,470,280);fire('up',1001,60,90);
+  await frame();check(original.every((v,i)=>v===read()[i]),'锁定后发生位置或缩放变化');
+  return '可见 '+Math.round(vx)+' × '+Math.round(vy)+' CSS px';
+ });
+ await test('编辑器没有未处理的脚本异常',()=>{check(!A.win.qaErrors.length,A.win.qaErrors.join(' / '))});
+ const summary=document.createElement('h2');summary.textContent='通过 '+good+' 项，失败 '+bad+' 项';listing.after(summary);
+};
+</script></html>

@@ -1,0 +1,280 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>增量同步验收</title><pre id="report">运行中</pre>
+<script type="module">
+const output=document.querySelector('pre'), lines=[],log=(s)=>{lines.push(s);output.textContent=lines.join('\n')},assert=(v,s)=>{if(!v)throw Error(s);log('PASS '+s)};
+const real=indexedDB,prefix='moxu-test-v4-'+crypto.randomUUID()+'-',realOpen=real.open.bind(real);
+let device='A',handles=[];
+Object.defineProperty(window,'indexedDB',{value:{open:(name,...args)=>{const r=realOpen(prefix+device,...args);r.addEventListener('success',()=>handles.push(r.result));return r}}});
+const req=r=>new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
+const end=tx=>new Promise((ok,no)=>{tx.oncomplete=ok;tx.onabort=()=>no(tx.error)});
+try{
+ const {load,state,save,purgeTrashedDocument}=await import('../dist/data.js');
+ const {exportDelta,acknowledgeDelta,applyDelta,makeBackup,readBackup}=await import('../dist/backup.js');
+ const {externalPdfFixture}=await import('./large-pdf-fixture.mjs');
+ const bytes=await externalPdfFixture(0);
+ const op=realOpen(prefix+device,3);
+ op.onupgradeneeded=()=>{
+  const db=op.result;db.createObjectStore('files',{keyPath:'id'});db.createObjectStore('pages',{keyPath:['doc','page']});db.createObjectStore('prefs');db.createObjectStore('journal');db.createObjectStore('attachments',{keyPath:'id'});
+ };
+ const old=await req(op),tx=old.transaction(['files','pages','attachments','journal'],'readwrite'),done=end(tx);
+ const asset={asset:'legacyAsset'},coords=Array.from({length:1800},(_,i)=>[i,52+Math.sin(i/12),.5]);
+ tx.objectStore('files').put({id:'d',type:'pdf',name:'旧版 PDF',parent:null,pageIds:['p'],pdf:asset,pdfAssets:{second:{asset:'otherId'}}});
+ tx.objectStore('attachments').put({id:'legacyAsset',blob:bytes});tx.objectStore('attachments').put({id:'otherId',blob:bytes});
+ const row={doc:'d',page:'p',data:{id:'p',source:0,type:'pdf',w:595,h:842,strokes:[]}};
+ tx.objectStore('pages').put(row);tx.objectStore('journal').put({...row,data:{...row.data,strokes:[{tool:'pen',color:'#202020',w:4,points:coords}]}},'pending');
+ await done;old.close();await load();let doc=state.items[0],page=doc.pages[0],s=page.strokes[0];
+ assert(handles.at(-1).version===4,'complete v3 upgrades to normal v4');
+ assert(s.id.length===36&&s.updatedAt>0&&!s.deleted&&page.inkLayers.length>=4,'v3 pending journal + UUID + layer stamps');
+ page.recordings=[{audioId:'mic',startTime:123,mimeType:'audio/webm',blob:new Blob(['opus-test'],{type:'audio/webm'})}];await save(doc,false,{page});
+ const base=await exportDelta();assert(Object.keys(base.attachments).length===2,'duplicate PDF aliases share 1 SHA-256 payload; audio is separate');
+ assert((await exportDelta()).operations.length===base.operations.length,'cancelled save keeps all operations exportable');
+ const full=await readBackup(await makeBackup());assert(await full.items[0].pages[0].recordings[0].blob.text()==='opus-test'&&full.items[0].pages[0].recordings[0].blob.type==='audio/webm','full backup restores audio type and bytes');
+ await acknowledgeDelta(base);assert(!(await exportDelta()).operations.length,'acknowledged records not re-exported');
+ s={...s,matrix:[1,0,0,1,22,32]};page.strokes=[s];await save(doc,false,{page});const move=await exportDelta(base.toRev);
+ assert(move.operations.length===1&&JSON.stringify(move.operations[0].payload)==='{"set":{"matrix":[1,0,0,1,22,32]}}'&&!Object.keys(move.attachments).length,'matrix-only move omits 1800 original points and all media');
+ log('MOVE BYTES '+new Blob([JSON.stringify(move)]).size+' / BASE BYTES '+new Blob([JSON.stringify(base)]).size);
+ await acknowledgeDelta(move);
+ page.strokes=[];await save(doc,false,{page});const erase=await exportDelta();
+ assert(erase.operations.length===1&&erase.operations[0].type==='stroke.delete'&&page.strokeTombstones[0].deleted,'erase writes a single tombstone');
+ device='B';await load();assert(state.items.length===0,'empty receiver');
+ const corrupt=structuredClone(base);Object.values(corrupt.attachments)[0].data='eA==';
+ let rejected=false;try{await applyDelta(corrupt)}catch{rejected=true}
+ assert(rejected&&!state.items.length,'corrupt hash rejected atomically');
+ rejected=false;try{await applyDelta(move)}catch{rejected=true}
+ assert(rejected&&!state.items.length,'missing base rejected before writes');
+ assert((await applyDelta(base)).applied===base.operations.length,'first delta reconstructs entire file');
+ assert((await applyDelta(base)).applied===0,'second import is idempotent');
+ doc=state.items[0];page=doc.pages[0];assert(await doc.pdf.text()===await bytes.text()&&await page.recordings[0].blob.text()==='opus-test','receiver hydrates original PDF + audio');
+ await applyDelta(erase);await applyDelta(move);page=state.items[0].pages[0];
+ assert(!page.strokes.length&&page.strokeTombstones[0].deleted,'newer delete wins when older matrix arrives last');
+ const later=structuredClone(move);later.operations[0].opId=crypto.randomUUID();later.operations[0].rev=erase.toRev+1;await applyDelta(later);
+ assert(state.items[0].pages[0].strokes[0].matrix[4]===22,'newer matrix wins over older deletion');
+ assert(!(await exportDelta()).operations.length,'receiver does not echo merged operations');
+ device='C';await load();await save(null,true,null,full);Object.assign(state,full);
+ await applyDelta(move);assert(state.items[0].pages[0].strokes[0].matrix[4]===22,'full backup base accepts a delta created before its restore date');
+ const reuse=structuredClone(move);const attachmentHash=Object.keys(base.attachments).find(h=>base.attachments[h].type==='audio/webm');
+ reuse.operations=[{opId:crypto.randomUUID(),rev:erase.toRev+6,docId:'d',pageId:'p',targetId:'p',type:'page.update',payload:{set:{recordings:[{audioId:'linked',startTime:342,mimeType:'audio/webm',blob:{asset:'sha256-'+attachmentHash}}]}},synced:false}];
+ await applyDelta(reuse);assert(await state.items[0].pages[0].recordings[0].blob.text()==='opus-test','full restore resolves a previously exported attachment by SHA, despite different local UUID');
+ doc=state.items[0];page=doc.pages[0];
+ const beforeRetry=page.strokes[0],afterRetry={...beforeRetry,matrix:[1,0,0,1,91,27]};
+ const broken={id:crypto.randomUUID(),tool:'image',src:'invalid image'};
+ page.strokes=[afterRetry,broken];rejected=false;try{await save(doc,false,{page,inkChanges:{updated:[{before:beforeRetry,after:afterRetry}],added:[{stroke:broken}]}})}catch{rejected=true}
+ assert(rejected,'aborted local save detected');
+ const dot={id:crypto.randomUUID(),tool:'pen',w:2,points:[[9,8,.5,0]]};
+ page.strokes=[afterRetry,dot];await save(doc,false,{page,inkChanges:{added:[{stroke:dot}]}});
+ const retry=await exportDelta(reuse.operations[0].rev);
+ assert(retry.operations.some(op=>op.targetId===afterRetry.id&&op.payload.set?.matrix?.[4]===91)&&retry.operations.some(op=>op.targetId===dot.id&&op.type==='stroke.add'),'retry captures earlier unsaved matrix as well as the new command');
+ device='D';
+ const early=realOpen(prefix+device,4);
+ early.onupgradeneeded=()=>{
+  const db=early.result;db.createObjectStore('files',{keyPath:'id'});db.createObjectStore('pages',{keyPath:['doc','page']});
+  db.createObjectStore('attachments',{keyPath:'id'});db.createObjectStore('prefs');db.createObjectStore('journal');db.createObjectStore('syncReceipts');
+  db.createObjectStore('assetHashes').createIndex('hash','hash');
+  const log=db.createObjectStore('oplog',{keyPath:'opId'});log.createIndex('doc','docId');log.createIndex('rev','rev');
+ };
+ const draft=await req(early),setup=draft.transaction([...draft.objectStoreNames],'readwrite'),ready=end(setup);
+ setup.objectStore('prefs').put(true,'ink-v4-seeded');setup.objectStore('prefs').put(19,'ink-clock');
+ setup.objectStore('files').put({id:'existing',type:'pdf',name:'保留的笔记',parent:null,pdf:{asset:'savedPDF'},pageIds:['p']});
+ setup.objectStore('attachments').put({id:'savedPDF',blob:bytes});setup.objectStore('pages').put({doc:'existing',page:'p',data:{id:'p',w:595,h:842,type:'pdf',source:0,strokes:[s]}});
+ for(const [i,id] of ['waiting','acknowledged','received'].entries())setup.objectStore('oplog').add({opId:id,rev:17+i,type:'stroke.update',targetId:s.id,docId:'existing',pageId:'p',payload:{set:{color:'#364a62'}},synced:i===2});
+ setup.objectStore('syncReceipts').put(true,'op:acknowledged');await ready;draft.close();
+ await load();
+ assert(handles.at(-1).version===5&&handles.at(-1).objectStoreNames.contains('pendingOps'),'early v4 repaired with one native schema upgrade');
+ assert(state.items[0].name==='保留的笔记'&&state.items[0].pages[0].strokes[0].id===s.id&&await state.items[0].pdf.text()===await bytes.text(),'early-v4 repair retains document, strokes and original PDF');
+ const pending=await exportDelta();assert(pending.operations.map(op=>op.opId).join(',')==='waiting','repair queues unsent operations only, respecting old receipts and remote imports');
+ await acknowledgeDelta(pending);await load();assert(handles.at(-1).version===5&&!(await exportDelta()).operations.length,'reopening repaired database does not reset receipts or repeat the repair');
+ device='A';await load();doc=state.items.find(x=>x.id==='d');
+ rejected=false;try{await purgeTrashedDocument(doc.id)}catch{rejected=true}
+ assert(rejected,'live documents are protected');
+ const shared={id:'shared',name:'共用 PDF',type:'pdf',parent:null,pdf:doc.pdf,pages:[{id:'shared-page',type:'pdf',source:0,w:595,h:842,strokes:[]}]};
+ await save(shared);state.items.push(shared);doc.deleted=true;await save(doc);
+ assert((await readBackup(await makeBackup())).items.some(x=>x.id==='d'&&x.deleted),'trash can be recovered from full backup');
+ await purgeTrashedDocument(doc.id);
+ const cleaned=await readBackup(await makeBackup()),out=await exportDelta();
+ assert(cleaned.items.length===1&&await cleaned.items[0].pdf.text()===await bytes.text(),'new full backup preserves only surviving shared PDF');
+ const history=out.operations.filter(op=>op.docId==='d');
+ assert(history.length===2&&history[0].payload.purgeBase&&history[1].payload.purged&&!JSON.stringify(history).includes('旧版 PDF'),'delta carries deletion without prior content');
+ const assets=await req(handles.at(-1).transaction('attachments').objectStore('attachments').getAll());
+ assert(assets.length===1&&await assets[0].blob.text()===await bytes.text(),'exclusive audio and legacy alias removed, shared bytes preserved');
+ device='B';await load();await applyDelta(out);await load();
+ assert(state.items.length===1&&state.items[0].id==='shared','peer applies permanent deletion and reopens shared PDF');
+ assert((await applyDelta(base)).applied===0&&!state.items.some(x=>x.id==='d'),'old sync data cannot resurrect purged notes');
+ device='E';await load();await applyDelta({format:'moxu-delta-1',operations:history,attachments:{}});
+ assert(!state.items.length,'fresh receiver accepts deletion without prior attachment');
+ device='A';await load();
+ await save(full.items,false,null,{...state,syncBaseRev:full.syncBaseRev});state.items.push(...full.items);
+ const recovered=await exportDelta(0,{remoteId:'b'.repeat(64)});
+ device='B';await load();await applyDelta(recovered);
+ assert(await state.items.find(x=>x.id==='d').pdf.text()===await bytes.text(),'explicitly restoring an older full backup also restores the document on the peer');
+
+ const failures=[],check=(ok,message)=>ok?log('PASS '+message):failures.push(message);
+ device='F';await load();await save(null,true,null,cleaned);await load();
+ check((await applyDelta(base)).applied===0&&!state.items.some(x=>x.id==='d'),'restoring a cleaned full backup blocks an older delta on a fresh device');
+ const forwarded=await exportDelta();
+ check(forwarded.operations.some(op=>op.opId===history[1].opId)&&!JSON.stringify(forwarded).includes('旧版 PDF'),'restored full backup preserves the original deletion without any old document payload');
+ device='Q';await load();await applyDelta(base);
+ await save(null,true,null,cleaned);await load();
+ const overlaid=await exportDelta(0,{remoteId:'1'.repeat(64)});
+ const oldHistory=overlaid.operations.filter(op=>op.docId==='d');
+ check(oldHistory.length===2&&oldHistory.some(op=>op.opId===history[1].opId&&op.payload.purged),
+  'overwrite removes old content and imports the actual purge on an established receiver');
+ check((await readBackup(await makeBackup())).purgedDocuments?.some(m=>m.opId===history[1].opId),
+  'a second backup after overwrite keeps the deletion boundary');
+ check(!(await applyDelta(base)).applied&&state.items.length===1,'old delta stays obsolete after overwrite');
+ device='G';await load();await applyDelta(base);
+ const localOnly={id:'local-only',name:'本机文件夹',type:'folder',parent:null};await save(localOnly);state.items.push(localOnly);
+ await save(cleaned.items,false,null,cleaned);await load();
+ check(state.items.some(x=>x.id==='d')&&state.items.some(x=>x.id==='shared')&&state.items.some(x=>x.id==='local-only'),
+  'merging a cleaned full backup never deletes existing local files');
+ const mergeCleaned=()=>save(cleaned.items,false,null,{...state,syncBaseRev:cleaned.syncBaseRev,purgedDocuments:cleaned.purgedDocuments});
+ device='M';await load();await mergeCleaned();await load();
+ check(!(await applyDelta(base)).applied&&!state.items.some(x=>x.id==='d'),'the default merge into an empty database preserves purge protection');
+ device='N';await load();await save(localOnly);state.items.push(localOnly);await mergeCleaned();await load();
+ state.purgedDocuments=cleaned.purgedDocuments;
+ await save();const unrelated=await readBackup(await makeBackup());
+ const userPrefs=await req(handles.at(-1).transaction('prefs').objectStore('prefs').get('user'));
+ check(unrelated.items.some(x=>x.id==='local-only')&&!unrelated.purgedDocuments&&!userPrefs.purgedDocuments&&
+  !(await exportDelta()).operations.some(op=>op.payload.purged),'merging into an unrelated library does not import or persist foreign deletions');
+ delete state.purgedDocuments;
+
+ device='H';await load();
+ const privateDoc={id:'private',name:'旧文件',type:'pdf',parent:null,pdf:bytes,thumb:'data:image/png;base64,'+btoa('old thumb'),
+  pages:[{id:'private-page',type:'pdf',source:0,w:595,h:842,strokes:[]}]};
+ await save(privateDoc);state.items.push(privateDoc);
+ const privateBase=await exportDelta();await acknowledgeDelta(privateBase);
+ const privateBackup=await readBackup(await makeBackup());
+ privateDoc.thumb='data:image/png;base64,'+btoa('new thumb');await save(privateDoc,false,{metadata:true});
+ privateDoc.deleted=true;await save(privateDoc);await purgeTrashedDocument(privateDoc.id);
+ const assetRows=()=>req(handles.at(-1).transaction('attachments').objectStore('attachments').getAll());
+ check(!(await assetRows()).length,'permanent deletion clears older private thumbnails as well as the current one');
+ const privateDelete=await exportDelta();await acknowledgeDelta(privateDelete);
+ // A delayed save confirmation must not mark a removed attachment as available again.
+ await acknowledgeDelta(privateBase);
+ await save(null,true,null,privateBackup);await load();
+ const manualRestore=await exportDelta(),combined=await exportDelta(0,{remoteId:'c'.repeat(64)});
+ check(Object.keys(manualRestore.attachments).length===1,'manual delta re-sends identical PDF bytes after permanent deletion');
+ device='I';await load();await applyDelta(privateBase);await applyDelta(privateDelete);
+ try{await applyDelta(manualRestore)}catch(e){failures.push(e.message)}
+ check(await state.items[0]?.pdf?.text()===await bytes.text(),'manual deltas restore a previously purged PDF on the receiving device');
+ device='J';await load();await applyDelta(privateBase);
+ const prior=state.items[0];prior.name='未同步的旧副本';prior.pdf=new Blob(['%PDF-1.4 stale private bytes'],{type:'application/pdf'});
+ prior.thumb='data:image/png;base64,'+btoa('outdated preview');
+ await save(prior);
+ await applyDelta(combined);await load();
+ const relay=await exportDelta(0,{remoteId:'d'.repeat(64)});
+ check(state.items[0]?.name==='旧文件'&&!state.items[0]?.thumb,'a purge and restore in one batch discard local previews from the old document');
+ check(Object.keys(relay.attachments).length===1&&!JSON.stringify(relay.operations).includes('未同步的旧副本')&&(await assetRows()).length===1,
+  'a later sync cannot relay old operations or attachments from before a batched purge and restore');
+
+ device='H';await load();await acknowledgeDelta(manualRestore);
+ const draw=async id=>{
+  const doc=state.items[0],page=doc.pages[0];
+  page.strokes.push({id,tool:'pen',points:[[1,2],[3,4]]});await save(doc,false,{page});return exportDelta();
+ };
+ const left=await draw('left');
+ device='I';await load();const right=await draw('right');await applyDelta(left);
+ check(state.items[0].pages[0].strokes.map(s=>s.id).sort().join()==='left,right','concurrent strokes merge on the receiving device after restoration');
+ device='H';await load();await applyDelta(right);
+ check(state.items[0].pages[0].strokes.map(s=>s.id).sort().join()==='left,right','concurrent strokes merge on the originating device after restoration');
+ const firstLifetime=state.items[0];firstLifetime.deleted=true;
+ await save(firstLifetime);await purgeTrashedDocument(firstLifetime.id);
+ const secondDelete=await exportDelta();await acknowledgeDelta(secondDelete);
+ await save(null,true,null,privateBackup);await load();const secondRestore=await exportDelta();
+ firstLifetime.thumb='data:image/png;base64,'+btoa('late preview');
+ let staleWrites=0;
+ for(const patch of [{metadata:true},null])try{await save(firstLifetime,false,patch)}catch{staleWrites++}
+ await load();
+ check(staleWrites===2&&!state.items[0]?.deleted&&state.items[0]?.thumb!==firstLifetime.thumb&&
+  !state.items[0]?.pages[0].strokes.length,'a late preview or full save cannot overwrite a freshly restored copy');
+ device='I';await load();await applyDelta(secondDelete);await applyDelta(secondRestore);
+ check(!(await applyDelta(combined)).applied&&!(await applyDelta(left)).applied&&!state.items[0]?.pages[0].strokes.length&&
+  await state.items[0]?.pdf.text()===await bytes.text(),'a second delete and restore rejects both the prior lifetime and its late edits');
+ const newestBackup=await readBackup(await makeBackup());
+ const latestEdit=await draw('newest');
+ device='R';await load();await applyDelta(privateBase);
+ await save(null,true,null,structuredClone(newestBackup));await load();
+ const overwritten=await exportDelta(0,{remoteId:'2'.repeat(64)});
+ const afterTag=newestBackup.items[0].afterPurge;
+ check(overwritten.operations.some(o=>o.opId===afterTag&&o.payload.purged)&&
+  overwritten.operations.some(o=>o.afterPurge===afterTag&&o.type==='document.add'&&!o.payload.purgeBase)&&
+  overwritten.operations.some(o=>o.afterPurge===afterTag&&o.type==='page.add'),
+  'overwrite across lifetimes emits a deletion and the full tagged document and pages');
+ device='S';await load();await applyDelta(privateBase);
+ try{await applyDelta(overwritten);await applyDelta(latestEdit)}
+ catch(e){failures.push('forwarded restoration failed: '+e.message)}
+ check(state.items[0]?.afterPurge===afterTag&&state.items[0].pages[0].strokes[0]?.id==='newest',
+  'a peer that still has the old file accepts the replacement and its next edit');
+ device='O';await load();await save(null,true,null,newestBackup);await load();
+ check(!(await applyDelta(combined)).applied&&!(await applyDelta(left)).applied,
+  'a full backup of a twice-restored document rejects a delayed deletion and restore from its first lifetime');
+ await applyDelta(latestEdit);
+ check(state.items[0]?.pages[0].strokes.map(s=>s.id).join()==='newest','a restored snapshot accepts only edits made after its own checkpoint');
+
+ const missingHistory=async pkg=>{
+  try{await applyDelta(pkg);return false}catch(error){if(!/较早的增量包/.test(error.message))throw error;await load();return true}
+ };
+ const restoredFile=()=>state.items.find(doc=>doc.id===privateDoc.id);
+ const firstTag=privateDelete.operations.find(op=>op.payload.purged).opId;
+ const secondTag=secondDelete.operations.find(op=>op.payload.purged).opId;
+ device='E';await load();await applyDelta(combined);
+ check(await missingHistory(secondRestore)&&restoredFile()?.afterPurge===firstTag,
+  'a second restore arriving before its deletion requires a retry and preserves the first restored file');
+ await applyDelta(secondDelete);
+ check(await missingHistory(latestEdit)&&!restoredFile(),'ink arriving before its matching restore requires a retry without reviving a deleted file');
+ await applyDelta(secondRestore);await applyDelta(latestEdit);await load();
+ check(restoredFile()?.afterPurge===secondTag&&restoredFile().pages[0].strokes.map(s=>s.id).join()==='newest',
+  'retrying missing dependencies in order restores both the file and the later ink');
+ const delayed=structuredClone(left);
+ delayed.operations[0].rev=latestEdit.toRev+100;
+ check(!(await applyDelta({...combined,operations:[...delayed.operations,...combined.operations]})).applied&&
+  !(await applyDelta(secondDelete)).applied&&restoredFile()?.pages[0].strokes.map(s=>s.id).join()==='newest',
+  'a known older deletion and its fast-clock edits remain obsolete and duplicate current deletions stay idempotent');
+ device='M';await load();await applyDelta(secondRestore);
+ check(await missingHistory(privateDelete)&&restoredFile()?.afterPurge===secondTag,
+  'a delayed unrelated deletion cannot erase a standalone restoration with a missing deletion marker');
+ await applyDelta(secondDelete);
+ check(!(await applyDelta(privateDelete)).applied&&restoredFile()?.afterPurge===secondTag,
+  'a matching deletion makes the delayed older deletion safely replayable');
+ device='N';await load();await applyDelta(privateBase);
+ check(await missingHistory(latestEdit)&&restoredFile()?.pages[0].strokes.length===0,
+  'ink from a later restoration cannot be applied to the original file with the same page ID');
+ check(await missingHistory(secondRestore)&&restoredFile()?.name===privateDoc.name&&!restoredFile().afterPurge,
+  'an unknown restoration cannot silently replace an existing file without its deletion');
+ await applyDelta({...secondRestore,operations:[...latestEdit.operations,...secondRestore.operations,...secondDelete.operations]});
+ check(restoredFile()?.afterPurge===secondTag&&restoredFile().pages[0].strokes.map(s=>s.id).join()==='newest',
+  'one batch containing the edit, restore and deletion in reverse order still converges');
+
+ device='K';await load();await applyDelta(privateDelete);
+ const legacy=structuredClone(manualRestore);
+ for(const op of legacy.operations){delete op.afterPurge;if(op.payload.set)delete op.payload.set.afterPurge}
+ await applyDelta(legacy);
+ check(await state.items[0]?.pdf.text()===await bytes.text(),'older explicit restores without a lifetime tag still load');
+ const stale=state.items[0];stale.deleted=true;await save(stale);await purgeTrashedDocument(stale.id);
+ let prevented=false;try{await save(stale,false,{metadata:true})}catch{prevented=true}
+ await load();check(prevented&&!state.items.length,'a late thumbnail write cannot recreate a purged document');
+
+ device='L';await load();
+ const folder={id:'only-folder',name:'保持文件夹',type:'folder',parent:null,deleted:true};await save(folder);state.items.push(folder);
+ const deleteFolder={format:'moxu-delta-1',operations:privateDelete.operations.map(op=>({...op,docId:folder.id,targetId:folder.id,
+  payload:op.payload.purgeBase?{set:{id:folder.id},purgeBase:true}:op.payload})),attachments:{}};
+ prevented=false;try{await applyDelta(deleteFolder)}catch{prevented=true}
+ await load();check(prevented&&state.items[0]?.id===folder.id,'a remote permanent deletion cannot remove a local folder');
+ device='P';await load();
+ const image='data:image/png;base64,'+btoa('shared image');
+ const first={id:'first',type:'note',name:'first',parent:null,deleted:true,coverImage:image,pages:[{id:'one',w:595,h:842,strokes:[]}]};
+ const second={...first,id:'second',name:'second',asset:'legacy metadata',deleted:false,pages:[{id:'two',w:595,h:842,strokes:[]}]};
+ await save([first,second]);state.items.push(first,second);
+ const localPrefix='moxu-ink-v3:'+prefix;
+ for(const suffix of ['a','b'])localStorage.setItem(localPrefix+suffix,'{}');
+ const [brokenKey,liveKey]=Object.keys(localStorage).filter(key=>key.startsWith(localPrefix));
+ try{
+  localStorage.setItem(brokenKey,'{');
+  localStorage.setItem(liveKey,JSON.stringify({doc:first.id,strokes:[{tool:'pen',points:[[5,9]]}]}));
+  await purgeTrashedDocument(first.id);
+  check(localStorage.getItem(liveKey)===null,'an unrelated damaged journal cannot prevent cleanup of private ink');
+ }finally{localStorage.removeItem(brokenKey);localStorage.removeItem(liveKey)}
+ try{await load();check(state.items[0]?.coverImage===image,'legacy metadata does not hide a shared image from purge reference checks')}
+ catch(e){failures.push(e.message)}
+ if(failures.length)throw Error(failures.join('\n'));
+ log('ALL PASSED');
+}catch(e){log('FAIL '+e.stack)}finally{for(const db of handles)db.close();for(const d of 'ABCDEFGHIJKLMNOPQRS')real.deleteDatabase(prefix+d)}
+</script>

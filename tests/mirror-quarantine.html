@@ -1,0 +1,44 @@
+<!doctype html><meta charset="utf-8"><title>恢复失败时保留本机镜像</title><pre></pre><script type="module">
+import {load,save,paper,state,withInkDatabase} from '../dist/data.js';
+import {makeBackup} from '../dist/backup.js';
+import {BackupDigest} from '../dist/backup-digest.js';
+import {startNativeMirror,flushNativeMirror,restoreNativeMirror,mirrorStatus} from '../dist/native-mirror.js';
+const out=document.querySelector('pre'),real=indexedDB,key='qa-damaged-'+crypto.randomUUID();
+const opened=[];
+window.indexedDB.open=new Proxy(real.open,{apply(target,_,[name,...args]){
+ const r=Reflect.apply(target,real,[key,...args]);r.addEventListener('success',()=>opened.push(r.result));return r;
+}});
+function check(value,label){if(!value)throw Error(label);out.textContent+='PASS '+label+'\n'}
+const doc=id=>({id,type:'note',name:id,pages:[paper()]});
+try{
+ await load();
+ const original='base-'+crypto.randomUUID()+'.moxu',bytes=new Uint8Array(await (await makeBackup({items:[doc('原有笔记')]})).arrayBuffer());
+ const hash=new BackupDigest();hash.update(bytes);
+ const h={files:[{name:original,size:bytes.length,sha256:hash.finish()}],head:original,clock:1,revision:1};
+ let damaged=true,next;
+ window.MoxuMirror={
+  listMirrorSnapshots:()=>JSON.stringify(h),
+  readMirrorChunk:(_,offset,n)=>damaged?'':btoa(String.fromCharCode(...bytes.subarray(offset,offset+n))),
+  beginMirrorSnapshot(name){next=name;return 'staged'},writeMirrorChunk:()=>true,
+  commitMirrorSnapshot(){h.head=next;return true},cancelMirrorSnapshot(){}
+ };
+ let failed=false;
+ try{await startNativeMirror()}catch{failed=true}
+ check(failed&&!state.items.length,'暂时读取失败时不覆盖数据库');
+ const local=doc('本机修改');await save(local);state.items.push(local);
+ await flushNativeMirror({baseline:true}).catch(()=>{});
+ check(h.head===original,'自动恢复失败后新建文件不会覆盖原有镜像');
+ const again=await import('../dist/native-mirror.js?restart');
+ await again.startNativeMirror().catch(()=>{});
+ await again.flushNativeMirror().catch(()=>{});
+ check(h.head===original&&again.mirrorStatus().error,'进程重启也不会清除镜像保护');
+ damaged=false;
+ const revision=await withInkDatabase(({revision})=>revision);
+ await again.restoreNativeMirror({replace:true,expectedRevision:revision,expectedHead:original});
+ check(state.items[0].id==='原有笔记','恢复前可重新验证原件');
+ await again.flushNativeMirror();
+ check(h.head!==original,'明确恢复成功后自动镜像可继续');
+ document.documentElement.dataset.result='pass';
+}catch(e){out.textContent+='FAIL '+e.stack;document.documentElement.dataset.result='fail'}
+finally{for(const h of opened)h.close();real.deleteDatabase(key)}
+</script>

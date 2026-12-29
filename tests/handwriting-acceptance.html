@@ -1,0 +1,78 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>原生手写桥接验收</title>
+<h1>手写笔迹识别界面验收</h1>
+<p>模拟安卓组件的异步回调，检查页面索引与搜索结果；测试数据只存在于此页面内存。</p>
+<ol id="cases"></ol><output id="result">正在验收</output><dialog id="dialog"></dialog>
+<script type="module">
+const base=new URL(location.pathname.includes('/tests/')?'../dist/':'../',location.href);
+const dialogModule=new URL('handwriting-dialog.js',base);
+// Test the current module when a previous run has already populated the HTTP cache.
+dialogModule.searchParams.set('acceptance',Date.now());
+const {openHandwritingDialog}=await import(dialogModule);
+const {searchPage}=await import(new URL('document-search.js',base));
+const el=s=>document.querySelector(s),assert=(v,msg)=>{if(!v)throw Error(msg)};
+async function wait(fn){
+ for(let i=0;i<200;i++){if(fn())return;await new Promise(resolve=>setTimeout(resolve,20))}
+ throw Error('等待回调超时 '+(el('[data-status]')?.textContent||''));
+}
+let pass=0,fail=0;
+async function check(name,task){
+ const row=document.createElement('li');el('#cases').append(row);
+ try{await task();row.textContent='通过 · '+name;pass++}catch(e){row.textContent='失败 · '+name+' · '+e.message;fail++}
+}
+const legacy={text:'PRINTED',box:[10,30,80,48],source:'print',breakAfter:true};
+const stroke={id:'pen',tool:'pen',points:[[15,52,.6,0],[23,65,.8,10],[33,62,.5,20]]};
+const page={id:'paper',ocr:[legacy],strokes:[stroke]},doc={id:'notebook',pages:[page]};
+let saves=0,downloads=0,recognitions=0,afterRequest,failSave=false;
+const context={doc,page,selected:[],persist:async(d,change,opt)=>{
+ assert(d===doc&&opt.page===page,'保存了错误的页面');
+ if(failSave)throw Error('模拟写盘失败');
+ saves++;
+}};
+await check('普通网页隐藏原生识别入口',()=>{
+ openHandwritingDialog(context);assert(!el('dialog').open&&!el('#handwritingForm'),'无原生组件却打开了识别面板');
+});
+window.MoxuInk={request(id,action,lang,payload){
+ setTimeout(()=>{
+  if(lang!=='en-US'){window.moxuInkResult(id,{ok:false,message:'语言不匹配'});return}
+  if(action==='download'){downloads++;window.moxuInkResult(id,{ok:true});return}
+  recognitions++;const points=JSON.parse(payload)[0]?.points;
+  if(!points||points.length!==stroke.points.length||points.at(-1)[2]!==20){
+   window.moxuInkResult(id,{ok:false,message:'发送到模型的点列不正确'});return
+  }
+  afterRequest?.();window.moxuInkResult(id,{ok:true,text:'Native ink'});
+ },20);
+}};
+await check('下载模型并接收设备完成回调',async()=>{
+ openHandwritingDialog(context);
+ el('select').value='en-US';el('select').dispatchEvent(new Event('change'));
+ el('[data-download]').click();
+ await wait(()=>el('[data-status]').textContent.includes('已就绪'));
+ assert(downloads===1,'未完成下载回调');
+});
+await check('笔迹识别后新旧索引都能定位',async()=>{
+ el('form').requestSubmit();await wait(()=>el('[data-status]').textContent.includes('已加入'));
+ assert(saves===1&&recognitions===1,'调用次数有误');
+ const saved=await searchPage(doc,page,'Native ink',true),old=await searchPage(doc,page,'PRINTED',true);
+ assert(el('textarea').value==='Native ink'&&saved[0].boxes[0].join()==='15,52,33,65','手写结果或坐标不符');
+ assert(page.ocr.includes(legacy)&&old[0].boxes[0].join()==='10,30,80,48','历史索引被覆盖');
+});
+await check('在途笔迹被更改时保留原索引',async()=>{
+ const before=page.ocr;afterRequest=()=>{page.strokes=[...page.strokes]};
+ el('form').requestSubmit();await wait(()=>el('[data-status]').textContent.includes('页面已变化'));
+ assert(page.ocr===before&&saves===1,'过时结果写入页面');afterRequest=null;
+});
+await check('索引保存失败后完整回滚',async()=>{
+ const before=page.ocr;failSave=true;
+ el('form').requestSubmit();await wait(()=>el('[data-status]').textContent.includes('写盘失败'));
+ assert(page.ocr===before&&saves===1,'失败操作未回滚');
+});
+await check('索引已满时保留全部历史图片文字',async()=>{
+ const full=Array.from({length:1200},(_,i)=>({...legacy,text:legacy.text+i}));
+ page.ocr=full;failSave=false;el('form').requestSubmit();
+ await wait(()=>el('[data-status]').textContent.includes('索引已满'));
+ assert(el('textarea').value==='Native ink'&&page.ocr===full&&saves===1,'满额时覆盖了以前的识别文字');
+});
+delete window.MoxuInk;delete window.moxuInkResult;
+if(el('dialog').open)el('dialog').close();
+el('#result').textContent='通过 '+pass+' 项，失败 '+fail+' 项';el('#result').dataset.done='true';
+</script></html>

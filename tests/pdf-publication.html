@@ -1,0 +1,39 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>跨存储 PDF 提交保护</title>
+<pre></pre><script type="module">
+import {load,save,paper,state} from '../dist/data.js';
+import {makeBackup} from '../dist/backup.js';
+import {BackupDigest} from '../dist/backup-digest.js';
+import {startNativeMirror} from '../dist/native-mirror.js';
+const key='moxu-publication-'+crypto.randomUUID(),open=indexedDB.open.bind(indexedDB);
+indexedDB.open=(name,...args)=>open(name==='moxu-notebook-local'?key:name,...args);
+const file=()=>({kind:'native-pdf',fileId:crypto.randomUUID(),size:101,name:'test.pdf',type:'application/pdf'});
+const book=pdf=>({id:crypto.randomUUID(),type:'pdf',pdf,name:pdf.name,pages:[{...paper(),source:0}]});
+const out=document.querySelector('pre'),settled=new Map();
+function check(v,s){if(!v)throw Error(s);out.textContent+='✓ '+s+'\n'}
+try{
+ await load();
+ const live=file(),old=file(),unowned=file(),current=book(live);
+ await save(current);state.items.push(current);
+ const bytes=new Uint8Array(await(await makeBackup({items:[book(old)]},{keepNativePdfs:true})).arrayBuffer());
+ const hash=new BackupDigest();hash.update(bytes);
+ const row={name:'base-'+crypto.randomUUID()+'.moxu',size:bytes.length,sha256:hash.finish()};
+ const manifest={head:row.name,files:[row],revision:1,clock:1};
+ window.MoxuMirror={listMirrorSnapshots:()=>JSON.stringify(manifest),
+  readMirrorChunk:(_,offset,n)=>btoa(String.fromCharCode(...bytes.subarray(offset,offset+n)))};
+ window.MoxuAndroid={
+  interruptedPdfImports:()=>JSON.stringify([live.fileId,old.fileId,unowned.fileId]),
+  settlePdfImport:(id,keep)=>{settled.set(id,keep);return true},
+  confirmPickedPdf:()=>''};
+ await startNativeMirror();
+ check(settled.get(live.fileId)===true&&settled.get(old.fileId)===true&&settled.get(unowned.fileId)===false,
+  '重开核对 IndexedDB 和镜像中的 PDF，保留双侧有效引用');
+ const aborted=book({...file(),pendingImport:true});
+ const put=IDBObjectStore.prototype.put;
+ IDBObjectStore.prototype.put=function(...args){const v=put.apply(this,args);if(this.name==='pages')this.transaction.abort();return v};
+ try{await save(aborted)}catch{}finally{IDBObjectStore.prototype.put=put}
+ check(!settled.has(aborted.pdf.fileId),'事务中止不确认原生副本');
+ const good=book({...file(),pendingImport:true});await save(good);
+ check(settled.get(good.pdf.fileId)===true,'写入事务提交后确认原生副本');
+ out.textContent+='ALL PASSED';
+}catch(e){out.textContent+='FAIL '+e.stack;document.documentElement.dataset.result='fail'}
+</script></html>

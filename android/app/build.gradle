@@ -1,0 +1,63 @@
+plugins {
+    id 'com.android.application' version '8.7.3'
+    id 'org.jetbrains.kotlin.android' version '2.1.21'
+}
+
+def siteAssets = tasks.register('copyNotebookAssets', Sync) {
+    into layout.buildDirectory.dir('generated/inkAssets')
+    from(rootProject.file('../dist')) {
+        into 'web'
+        exclude '.openai/**', '**/.*', 'verify27/**', 'qa-*/**'
+    }
+}
+
+android {
+    namespace 'app.moxu.notebook'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'app.moxu.notebook.v26'
+        testApplicationId 'com.moxu.notebook.test'
+        minSdk 26
+        targetSdk 35
+        versionCode 11
+        versionName '1.4.0'
+        testInstrumentationRunner 'app.moxu.notebook.PdfStoreDeviceTest'
+    }
+    buildTypes {
+        debug {
+            // Start with an independent library and support the emulator on Windows.
+            ndk { abiFilters 'arm64-v8a', 'x86_64' }
+        }
+        release {
+            ndk { abiFilters 'arm64-v8a' }
+        }
+    }
+    sourceSets.main {
+        manifest.srcFile '../AndroidManifest.xml'
+        java.srcDirs = ['../src']
+        kotlin.srcDirs = ['../src']
+        res.srcDirs = ['../res']
+        assets.srcDir layout.buildDirectory.dir('generated/inkAssets')
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = '17' }
+}
+androidComponents {
+    onVariants(selector().withBuildType('debug')) { variant ->
+        variant.applicationId.set('com.moxu.notebook')
+    }
+}
+// The generated asset directory contains web/index.html, matching the local WebView origin.
+tasks.named('preBuild').configure { dependsOn siteAssets }
+dependencies {
+    implementation 'androidx.webkit:webkit:1.12.1'
+    implementation 'androidx.activity:activity:1.9.3'
+    implementation 'androidx.work:work-runtime:2.7.0'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    implementation 'com.google.mlkit:digital-ink-recognition:19.0.0'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.8.1'
+}

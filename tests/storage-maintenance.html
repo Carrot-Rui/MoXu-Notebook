@@ -1,0 +1,147 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>本地存储维护回归</title>
+<pre id="report"></pre><script type="module">
+const out=document.querySelector('#report'),name='moxu-maintenance-'+crypto.randomUUID();
+const open=indexedDB.open.bind(indexedDB);
+indexedDB.open=(key,...args)=>open(key==='moxu-notebook-local'?name:key,...args);
+const db=await import('../dist/data.js');
+const get=r=>new Promise((yes,no)=>{r.onsuccess=()=>yes(r.result);r.onerror=()=>no(r.error)});
+function check(ok,why){if(!ok)throw Error(why);out.textContent+='✓ '+why+'\n'}
+const note=id=>({id,name:id,type:'note',parent:null,pages:[db.paper()]});
+const image=n=>'data:image/png;base64,'+btoa('thumb'+n);
+const all=store=>db.withInkDatabase(({db})=>get(db.transaction(store).objectStore(store).getAll()));
+const issues=[];
+async function test(job){try{await job()}catch(e){issues.push(e);out.textContent+='✗ '+e.stack+'\n'}}
+await db.load();
+await test(async()=>{
+ const first=note('first');first.thumb=first.coverImage=image(0);db.state.items.push(first);await db.save(first);
+ for(let i=1;i<=30;i++){first.thumb=image(i);await db.save(first,false,{metadata:true})}
+ const assets=await all('attachments');
+ check(assets.length<=2,'连续替换 30 次缩略图仅保留当前缩略图和封面，附件数 '+assets.length);
+ await db.load();check(db.item('first').coverImage===image(0)&&db.item('first').thumb===image(30),'同源封面保持可读');
+});
+await test(async()=>{
+ await db.withInkDatabase(async({db})=>{
+  const tx=db.transaction(['attachments','prefs','files'],'readwrite'),files=tx.objectStore('files');
+  const file=await get(files.get('first'));
+  for(const key of ['orphan',file.coverImage.asset])tx.objectStore('prefs').put(key,['old-preview','first',key]);
+  tx.objectStore('attachments').put({id:'orphan',blob:new Blob(['old'],{type:'image/png'})});
+ });
+ await db.load();
+ check(!(await all('attachments')).some(x=>x.id==='orphan')&&db.item('first').coverImage===image(0),'清理历史旧缩略图时保护仍被封面和操作日志引用的附件');
+});
+await test(async()=>{
+ const books=Array.from({length:16},(_,i)=>{
+  const doc=note('shelf-'+i);
+  doc.pages=Array.from({length:9},(_,k)=>({...db.paper(),template:image(100+i),strokes:[{tool:'text',text:i+'-'+k,x:1,y:2}]}));
+  return doc;
+ });
+ await db.save(books);
+ const calls=[],original=IDBObjectStore.prototype.getAll,one=IDBObjectStore.prototype.get;
+ IDBObjectStore.prototype.getAll=function(...args){if(['attachments','pages'].includes(this.name)&&!args[0])calls.push(this.name);return original.apply(this,args)};
+ IDBObjectStore.prototype.get=function(...args){if(this.name==='pages')calls.push(this.name);return one.apply(this,args)};
+ try{await db.load({shelfOnly:true})}finally{IDBObjectStore.prototype.getAll=original;IDBObjectStore.prototype.get=one}
+ check(!calls.length,'书架启动不调取所有页面或附件，读取次数 '+calls.length);
+ const d=db.item('shelf-7'),other=db.item('shelf-3');
+ check(d.pages.length===9&&!d.pages[0].strokes,'书架保留页数但不解码未打开的笔记');
+ const renamed={...d,name:'rename'};await db.save(renamed);d.name=renamed.name;
+ await Promise.all([db.ensurePages(d),db.ensurePages(d)]);
+ check(d.pages[8].strokes[0].text==='7-8'&&d.pages[7].template===image(107)&&!other.pages[0].strokes,'重命名、并发打开仅装入目标笔记');
+ const backup=await db.snapshotForBackup();
+ check(backup.items.find(d=>d.id===other.id).pages[5].strokes[0].text==='3-5'&&!other.pages[0].strokes,'完整备份包含尚未打开的笔记且不长期占用其内存');
+ await db.load();check(db.item(d.id).name==='rename'&&db.item(d.id).pages[8].strokes[0].text==='7-8','书架修改未覆盖历史正文');
+});
+await test(async()=>{
+ const doc=note('rapid'),p=doc.pages[0];db.state.items.push(doc);await db.save(doc);
+ const original=IDBObjectStore.prototype.put;
+ let count=0;
+ IDBObjectStore.prototype.put=function(...args){if(this.name==='pages')count++;return original.apply(this,args)};
+ try{
+  const writes=[];
+  for(let i=0;i<60;i++){
+   const stroke={id:'ink'+i,tool:'pen',w:2,points:[[i,0],[i,10]]};
+   p.strokes.push(stroke);
+   const inkChanges={added:[{index:i,stroke}],removed:[],updated:[]};
+   db.journal(doc,p,inkChanges);writes.push(db.save(doc,false,{page:p,inkChanges}));
+  }
+  const before=await db.withInkDatabase(({db})=>get(db.transaction('pages').objectStore('pages').get([doc.id,p.id])));
+  await Promise.all(writes);
+  check(before.data.strokes.length===60,'同步读取前已提交连续 60 笔');
+  check(count<=3,'连续 60 笔整页写入次数 '+count);
+  await db.load();const saved=db.item('rapid').pages[0];
+  check(saved.strokes.length===60&&saved.strokes.every(s=>s.updatedAt>0),'合并落盘保留逐笔同步记录及时间戳');
+ }finally{IDBObjectStore.prototype.put=original}
+});
+await test(async()=>{
+ const doc=note('large-tail'),p=doc.pages[0];db.state.items.push(doc);
+ const pen=i=>({id:'p'+i,tool:'pen',w:3,points:[[i,1],[i,2]]});
+ p.strokes=Array.from({length:500},(_,i)=>pen(i));await db.save(doc);
+ const original=IDBObjectStore.prototype.put,read=IDBObjectStore.prototype.get;
+ let count=0,reads=0;
+ IDBObjectStore.prototype.put=function(...args){if(this.name==='pages')count++;return original.apply(this,args)};
+ IDBObjectStore.prototype.get=function(...args){if(this.name==='pages')reads++;return read.apply(this,args)};
+ try{
+  for(let i=500;i<510;i++){
+   const stroke=pen(i);p.strokes.push(stroke);
+   const inkChanges={added:[{index:i,stroke}],removed:[],updated:[]};
+   db.journal(doc,p,inkChanges);await db.save(doc,false,{page:p,inkChanges});
+  }
+  check(count<2&&reads<2,'500 笔后逐笔等待提交 10 次的整页读写 '+reads+'/'+count);
+ }finally{IDBObjectStore.prototype.put=original;IDBObjectStore.prototype.get=read}
+ await db.load();
+ const reloaded=db.item(doc.id).pages[0];
+ check(reloaded.strokes.length===510&&reloaded.strokes.at(-1).id==='p509','模拟中断后重开，自动合并已提交笔迹增量');
+});
+await test(async()=>{
+ const {exportDelta,applyDelta,acknowledgeDelta,webDavReceipts,resetWebDavReceipts}=await import('../dist/delta-backup.js');
+ const remoteId='c'.repeat(64),commit='e'.repeat(64);
+ const pending=await exportDelta(),before=(await all('oplog')).length;
+ const local=note('pending-only');local.pages[0].strokes=[{tool:'pen',id:'not-sent',points:[[0,1],[2,3]]}];
+ db.state.items.push(local);await db.save(local);
+ await webDavReceipts(remoteId,commit,pending.operations);
+ const after=(await all('oplog')).length;
+ check(after<before-400,'已确认历史压缩，物理记录 '+before+' → '+after);
+ check((await exportDelta(0,{remoteId})).operations.every(op=>op.docId===local.id),'已收到回执的服务器只收到尚未确认的操作');
+ const manual=await exportDelta();
+ check(pending.operations.every((op,i)=>JSON.stringify(op)===JSON.stringify(manual.operations[i])),'压缩后手工增量仍逐笔保留原始操作及顺序');
+ const mirror=await db.committedMirrorState(pending.operations.at(-56).rev);
+ check(mirror.operations.filter(op=>op.docId==='large-tail').length===55,'镜像游标位于压缩块中间时只读取更新的笔迹');
+ await acknowledgeDelta(pending);
+ check((await exportDelta()).operations.every(op=>op.docId===local.id),'历史包的迟到确认不会清除新操作');
+ await resetWebDavReceipts(remoteId);
+ const rebuilt=await exportDelta(0,{remoteId});
+ check(rebuilt.operations.length===manual.operations.length,'清空服务器回执后可重新导出所有操作');
+ const replay=await applyDelta(rebuilt);
+ check(replay.applied===0,'重复收到已压缩的操作不会重写笔记');
+ const book=db.item('large-tail');book.name='压缩后修改';await db.save(book);
+ const update=(await exportDelta()).operations.find(op=>op.docId===book.id&&op.type==='document.update');
+ await applyDelta({format:'moxu-delta-1',operations:[{...update,opId:'remote-update',rev:update.rev+1,payload:{set:{name:'来自远端'}}}],attachments:{}});
+ const restored=db.item(book.id);
+ check(restored.name==='来自远端'&&restored.pages[0].strokes.length===510,'来自离线设备的编辑可在压缩历史上重放');
+ restored.deleted=true;await db.save(restored);await db.purgeTrashedDocument(book.id);
+ const left=(await exportDelta(0,{remoteId})).operations.filter(op=>op.docId===book.id);
+ check(left.length===2&&left.some(op=>op.payload.purged)&&left.some(op=>op.payload.purgeBase),'永久删除会移除已压缩的历史，只保留删除边界');
+});
+await test(async()=>{
+ const long='旧'.repeat(241),page='页'.repeat(241),stroke='笔'.repeat(241);
+ await db.withInkDatabase(async({db})=>{
+  const tx=db.transaction(['files','pages','oplog','pendingOps'],'readwrite');
+  const file={id:long,name:'超长旧文件',type:'note',parent:null,pageIds:[page]};
+  const p={id:page,type:'blank',w:595,h:842,strokes:[{id:stroke,tool:'pen',points:[[1,2],[2,3]]}]};
+  tx.objectStore('files').add(file);tx.objectStore('pages').add({doc:long,page,data:p});
+  const log=(opId,type,pageId,targetId,set,rev)=>{
+   tx.objectStore('oplog').add({opId,type,pageId,targetId,docId:long,rev,payload:{set}});
+   tx.objectStore('pendingOps').put({opId,rev});
+  };
+  log('l1','document.add','',long,file,1);log('l2','page.add',page,page,{...p,strokes:[]},2);log('l3','stroke.add',page,stroke,p.strokes[0],3);
+ });
+ await db.load({shelfOnly:true});
+ const old=await db.ensurePages(db.state.items.find(doc=>doc.name==='超长旧文件'));
+ const {exportDelta}=await import('../dist/backup.js'),{validOperation}=await import('../dist/ink-sync.js');
+ const ops=(await exportDelta()).operations.filter(op=>['l1','l2','l3'].includes(op.opId));
+ check(old.id.length<=240&&old.pages[0].id.length<=240&&ops.length===3&&ops.every(validOperation)&&ops[2].targetId===old.pages[0].strokes[0].id,'已在旧版本保存的超长键和操作日志一并迁移');
+ old.name='旧版迁移后';await db.save(old);await db.load();
+ check(db.item(old.id)?.pages[0].strokes[0].id===ops[2].targetId,'迁移后继续修改，重开保持原有笔迹');
+});
+if(issues.length){out.textContent+='FAIL '+issues.length;document.documentElement.dataset.result='fail'}
+else{out.textContent+='ALL PASSED';document.documentElement.dataset.result='pass'}
+</script></html>

@@ -1,0 +1,46 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>大型资料库与密集手写回归</title><pre></pre>
+<script type="module">
+const out=document.querySelector('pre'),large=new URLSearchParams(location.search).has('large');
+const open=indexedDB.open.bind(indexedDB),name='moxu-volume-'+crypto.randomUUID();
+indexedDB.open=(key,...args)=>open(key==='moxu-notebook-local'?name:key,...args);
+const db=await import('../dist/data.js'),{exportDelta}=await import('../dist/delta-backup.js');
+const check=(yes,label)=>{if(!yes)throw Error(label);out.textContent+='PASS '+label+'\n'};
+const stroke=n=>({id:'s'+n,tool:'pen',color:'#211320',w:3,points:[[n,5,.4],[n+1,8,.6],[n+4,3,.2]]});
+const book=i=>({id:'doc'+i,name:'资料 '+i,parent:null,type:'note',pages:[db.paper()]});
+const size=large?50000:1500,count=large?1000:50,bookSize=large?1000:30;
+try{
+ await db.load();
+ const docs=Array.from({length:count},(_,i)=>book(i));
+ docs[0].pages=Array.from({length:bookSize},()=>db.paper());
+ docs[0].pages[0].strokes=Array.from({length:size},(_,i)=>stroke(i));
+ await db.save(docs);
+ const initial=performance.now();
+ await db.load({shelfOnly:true});
+ check(db.state.items.length===count&&!db.item('doc0').pages[0].strokes,'仅载入 '+count+' 本书架，耗时 '+Math.round(performance.now()-initial)+' ms');
+ const doc=db.item('doc0');await db.ensurePages(doc);const p=doc.pages[0];
+ check(doc.pages.length===bookSize&&p.strokes.length===size&&!db.item('doc1').pages[0].strokes,'按需读取 '+bookSize+' 页，首页 '+size+' 笔');
+ const writes=[],start=performance.now(),oldPut=IDBObjectStore.prototype.put;
+ let whole=0;
+ IDBObjectStore.prototype.put=function(...args){if(this.name==='pages')whole++;return oldPut.apply(this,args)};
+ function save(inkChanges){db.journal(doc,p,inkChanges);writes.push(db.save(doc,false,{page:p,inkChanges}))}
+ function add(i){const pen=stroke(i);p.strokes.push(pen);save({added:[{index:p.strokes.length-1,stroke:pen}]})}
+ try{
+  for(let i=size;i<size+69;i++)add(i);
+  const before=p.strokes[17],after={...before,matrix:[1,0,0,1,35,72]};
+  p.strokes[17]=after;save({updated:[{before,after,index:17}]});
+  const [removed]=p.strokes.splice(35,1);save({removed:[{index:35,stroke:removed}]});
+  for(let i=size+69;i<size+81;i++)add(i);
+  await Promise.all(writes);
+ }finally{IDBObjectStore.prototype.put=oldPut}
+ check(whole<=4&&whole>0,'81 次新增、移动和删除合并为 '+whole+' 次整页写入，耗时 '+Math.round(performance.now()-start)+' ms');
+ check(!db.unprotectedInk.has(p)&&!db.failedInkWrites.size,'全部写入完成且不再存在失败标记');
+ await db.load({shelfOnly:true});
+ const again=db.item('doc0');await db.ensurePages(again);const got=again.pages[0];
+ check(got.strokes.length===size+80&&got.strokes.at(-1).id==='s'+(size+80)&&got.strokes.every((s,i)=>s.id==='s'+(i<35?i:i+1)&&s.updatedAt>0),'重新打开后 ID、顺序和时间戳完整');
+ check(got.strokes[17].matrix[4]===35&&got.strokeTombstones.some(s=>s.id==='s35'&&s.deleted),'移动和擦除均已提交');
+ const delta=await exportDelta(size);
+ check(delta.operations.some(op=>op.type==='stroke.update'&&op.targetId==='s17')&&delta.operations.some(op=>op.type==='stroke.delete'&&op.targetId==='s35')&&
+  delta.operations.filter(op=>op.type==='stroke.add'&&Number(op.targetId.slice(1))>=size).length===81,'增量包含新增、变换和删除三个类别的全部操作');
+ document.documentElement.dataset.result='pass';
+}catch(e){out.textContent+='FAIL '+e.stack;document.documentElement.dataset.result='fail'}
+</script></html>

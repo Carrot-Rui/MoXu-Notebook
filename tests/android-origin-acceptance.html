@@ -1,0 +1,30 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>墨序存储路径升级验收</title>
+<p id="result">正在检查笔记数据…</p>
+<script type="module">
+const out=document.querySelector('#result');
+const req=r=>new Promise((resolve,reject)=>{r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)});
+const done=t=>new Promise((resolve,reject)=>{t.oncomplete=resolve;t.onabort=t.onerror=()=>reject(t.error)});
+try{
+ const destination=location.pathname.endsWith('/assets/web/index.html');
+ const key=destination?new URLSearchParams(location.search).get('probe'):crypto.randomUUID();
+ if(!/^[a-f0-9-]{36}$/.test(key))throw Error('无效的测试编号');
+ const name='moxu-origin-fixture-'+key;
+ const open=indexedDB.open(name,4);
+ open.onupgradeneeded=()=>{
+  if(destination)throw Error('旧数据库不可见');
+  open.result.createObjectStore('pages',{keyPath:'id'});
+ };
+ const db=await req(open);
+ if(!destination){
+  const tx=db.transaction('pages','readwrite'),saved=done(tx);
+  tx.objectStore('pages').put({id:'note',points:[[17,33,0.4,12]],fileId:key});
+  await saved;db.close();sessionStorage.setItem(name,location.origin);
+  location.replace('./assets/web/index.html?probe='+key);
+ }else{
+  const tx=db.transaction('pages'),page=await req(tx.objectStore('pages').get('note'));
+  if(sessionStorage.getItem(name)!==location.origin||page.fileId!==key||page.points[0][3]!==12)throw Error('笔迹或 PDF 引用变化');
+  db.close();await req(indexedDB.deleteDatabase(name));sessionStorage.removeItem(name);
+  out.textContent='通过：旧入口写入的 IndexedDB 笔迹和 PDF 文件标识，在新入口导航后完整读出。';
+ }
+}catch(error){out.textContent='失败：'+error.message}
+</script></html>

@@ -1,0 +1,62 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>录音中断回归</title>
+<pre></pre><script type="module">
+const out=document.querySelector('pre'),dbname='recording-'+crypto.randomUUID(),base=new URL('../dist/',location.href);
+function check(ok,why){if(!ok)throw Error(why);out.textContent+='✓ '+why+'\n'}
+const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function open(){
+ const frame=document.createElement('iframe');
+ frame.srcdoc='<base href="'+base+'"><script>const open=indexedDB.open.bind(indexedDB);indexedDB.open=(name,...args)=>open("'+dbname+'",...args);window.mod=s=>import(s);<\/script>';
+ document.body.append(frame);
+ const w=frame.contentWindow;while(!w.mod)await delay(10);
+ const data=await w.mod('./data.js');await data.load();
+ const read=()=>data.withInkDatabase(({db})=>new Promise((ok,no)=>{
+  const r=db.transaction('journal').objectStore('journal').getAll();r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);
+ }));
+ return {frame,w,data,read};
+}
+async function start({w,data},doc){
+ const t=new w.EventTarget(),stream={getTracks:()=>[t],getAudioTracks:()=>[t]};t.stop=()=>{};
+ Object.defineProperty(w.navigator,'mediaDevices',{configurable:true,value:{getUserMedia:async()=>stream}});
+ w.MediaRecorder=class{
+  start(){this.state='recording';this.mimeType='audio/webm'}
+  stop(){this.state='inactive'} // the final onstop event may never arrive
+ };
+ const {AudioInk}=await w.mod('./audio-ink.js');
+ const c=new AudioInk({getDoc:()=>doc,getPage:()=>doc.pages[0],persist:data.save,redraw:()=>{},notify:()=>{}});
+ await c.start();
+ const part=text=>c.recording.recorder.ondataavailable({data:new w.Blob([text],{type:'audio/webm'})});
+ return {c,part};
+}
+try{
+ const a=await open(),doc={id:'A',name:'A',type:'note',created:10,parent:null,pages:[a.data.paper(),a.data.paper()]};
+ a.data.state.items.push(doc);await a.data.save(doc);
+ const {c,part}=await start(a,doc);
+ part('first');c.stamp(doc.pages[1],'pen');part('second');
+ await delay(100);
+ check((await a.read()).length>=3,'结束之前已持久化两片测试数据和跨页会话索引');
+ const b=await open(),audio=await b.w.mod('./recording-journal.js');
+ check(!(await audio.interruptedRecordings()).length,'其他窗口不能接管正在录制的会话');
+ a.frame.remove();await delay(80);
+ const drafts=await audio.interruptedRecordings();
+ check(drafts.length===1,'没有收到结束事件，重开可选择恢复');
+ const wrong=b.data.item('A');wrong.created=99;
+ let refused=false;try{await audio.restoreRecording(drafts[0])}catch{refused=true}
+ check(refused&&!wrong.pages[0].recordings,'同 ID 不同创建时间不能误恢复');
+ wrong.created=10;
+ await audio.restoreRecording(drafts[0]);
+ const p=wrong.pages[0].recordings[0];
+ check(await p.blob.text()==='firstsecond'&&wrong.pages[1].recordings[0].blob===p.blob,'按原顺序恢复，跨页使用同一个附件');
+ check(!(await b.read()).length,'提交笔记后清理临时录音');
+ const live=await start(b,wrong);live.part('third');
+ const recorder=live.c.recording.recorder;
+ let fail=true;live.c.persist=async(...args)=>{if(fail)throw Error('模拟写盘失败');return b.data.save(...args)};
+ const ended=live.c.end();recorder.onstop();await ended.catch(()=>{});
+ check(live.c.unsaved&&(await b.read()).length>=2,'录音保存失败保留可恢复分片');
+ fail=false;await live.c.retry();
+ check(!(await b.read()).length&&wrong.pages[0].recordings.length===2,'正常保存重试只写入一次并清理临时数据');
+ const temp=await start(b,wrong);temp.part('fourth');await delay(100);
+ wrong.deleted=true;await b.data.save(wrong);await b.data.purgeTrashedDocument(wrong.id);
+ check(!(await b.read()).length,'永久删除笔记也删除其未完成录音');
+ b.frame.remove();out.textContent+='ALL PASSED';
+}catch(e){out.textContent+='FAIL '+e.stack;document.documentElement.dataset.result='fail'}
+</script></html>

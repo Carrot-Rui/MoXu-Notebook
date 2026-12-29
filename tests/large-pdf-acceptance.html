@@ -1,0 +1,43 @@
+<!doctype html><meta charset="utf-8"><title>墨序大文件验收</title><pre id="result">正在创建 251 MiB 本机 PDF…</pre>
+<script type="module">
+import {importPdf,withPdf,renderPdf} from './pdf.js';
+import {discardPdf,localPdfFile,storeManagedPdf} from './managed-pdf.js';
+import {attachmentCodec} from './attachments.js';
+import {externalPdfFixture,testNativeFiles} from './large-pdf-fixture.mjs';
+const report=document.querySelector('#result'),fixture='qa-'+crypto.randomUUID()+'.pdf',testDB='qa-'+crypto.randomUUID();
+const req=r=>new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
+const done=tx=>new Promise((ok,no)=>{tx.oncomplete=ok;tx.onabort=()=>no(tx.error)});
+const check=(yes,m)=>{if(!yes)throw Error(m)};
+let root,ref,db,native;
+try{
+ const query=new URLSearchParams(location.search),mib=Number(query.get('mib')||251);
+ const f=await externalPdfFixture(mib),quota=await navigator.storage.estimate();
+ report.textContent='开始测试 '+mib+' MiB，剩余配额 '+Math.floor((quota.quota-quota.usage)/1048576)+' MiB';
+ const started=performance.now();
+ if(query.has('native'))native=testNativeFiles();
+ const source=native?native.add(f):mib<=50?await storeManagedPdf(f):f;
+ const doc=await importPdf(source,null);ref=doc.pdf;
+ const imported=Math.round(performance.now()-started);
+ check(ref.kind===(native?'native-pdf':'opfs-pdf')&&ref.size>=mib*1024*1024,'未进入本机大文件存储');
+ if(!native)check((await localPdfFile(ref)).size===f.size,'文件大小异常');
+
+ const op=indexedDB.open(testDB,1);
+ op.onupgradeneeded=()=>{op.result.createObjectStore('attachments',{keyPath:'id'});op.result.createObjectStore('docs',{keyPath:'id'})};
+ db=await req(op);const pack=attachmentCodec().pack(),write=db.transaction(['docs','attachments'],'readwrite'),saved=done(write);
+ write.objectStore('docs').put(pack.document(doc));pack.write(write.objectStore('attachments'));await saved;pack.committed();
+ const read=db.transaction(['docs','attachments']),[meta,assets]=await Promise.all([req(read.objectStore('docs').get(doc.id)),req(read.objectStore('attachments').getAll())]);
+ check(assets.length===1&&assets[0].managed.fileId===ref.fileId&&!assets[0].blob,'IndexedDB 含原文或元数据无效');
+ const restored=await attachmentCodec().hydrate(assets).document(meta),fresh=await import('./pdf.js?qa-reopen');
+ const outline=await fresh.withPdf(restored,pdf=>pdf.getOutline()),canvas=await fresh.renderPdf(restored,restored.pages[1],400,1);
+ const pixels=canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height).data;
+ let blues=0;for(let i=0;i<pixels.length;i+=4)if(pixels[i+2]>220&&pixels[i]<45&&pixels[i+1]<45)blues++;
+ check(restored.pages.length===2&&blues>25&&outline[0].title==='Final page','末页绘制或目录失败');
+ await discardPdf(ref);ref=null;
+ const broken=await import('./pdf.js?qa-missing');let failure=false;
+ try{await broken.withPdf(restored,pdf=>pdf.numPages)}catch(err){failure=/重新导入|重新选择/.test(err.message)}
+ check(failure,'丢失的文件未显示恢复提示');
+ document.documentElement.dataset.result='pass';
+ report.textContent=JSON.stringify({status:'PASS',sourceBytes:f.size,transport:native?.stats||'OPFS',quotaBytes:quota.quota,freeBytes:quota.quota-quota.usage,importMs:imported,pages:restored.pages.length,lastPageBluePixels:blues,bookmark:outline[0].title,attachmentRows:assets.length,missingRejected:failure});
+}catch(err){document.documentElement.dataset.result='fail';report.textContent='FAIL '+(err.stack||err)}
+finally{if(ref)await discardPdf(ref).catch(()=>{});if(root)await root.removeEntry(fixture).catch(()=>{});native?.restore();db?.close();indexedDB.deleteDatabase(testDB)}
+</script>

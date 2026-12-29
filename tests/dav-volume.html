@@ -1,0 +1,60 @@
+<!doctype html><meta charset="utf-8"><title>WebDAV 历史提交与回执压力测试</title>
+<pre></pre><script type="module">
+import {load,withInkDatabase,state,ensurePages} from '../dist/data.js';
+import {reconcileWebDav} from '../dist/webdav-sync.js';
+import {applyDelta,webDavReceipts} from '../dist/delta-backup.js';
+import {contentHash} from '../dist/binary-attachments.js';
+import {request} from '../dist/idb.js';
+const real=indexedDB,dbName='dav-history-'+crypto.randomUUID(),open=real.open.bind(real);
+Object.defineProperty(window,'indexedDB',{value:{open:(_,v)=>open(dbName,v)}});
+const out=document.querySelector('pre'),check=(ok,message)=>{if(!ok)throw Error(message);out.textContent+='✓ '+message+'\n'};
+let db;
+try{
+ await load({shelfOnly:true});db=await withInkDatabase(({db})=>db);
+ const count=Math.min(10000,Math.max(200,Number(new URLSearchParams(location.search).get('count')||1000)));
+ const endpoint='https://example.invalid/volume/',remoteId='4'.repeat(64),commits=new Map();
+ for(let n=0;n<count;n++){
+  const id='book-'+n,page='first',op=(type,pageId,targetId,set,seq)=>({
+   type,pageId,docId:id,targetId,payload:{set},rev:n*4+seq,opId:id+'-'+seq
+  });
+  const operations=[
+   op('document.add','',id,{id,name:'笔记'+n,parent:null,type:'note',pageIds:[page]},1),
+   op('page.add',page,page,{id:page,w:595,h:842,type:'grid'},2),
+   op('stroke.add',page,'ink-'+n,{tool:'pen',id:'ink-'+n,w:3,points:[[1,n],[10,n]]},3)
+  ];
+  const data=new Blob([JSON.stringify({format:'moxu-delta-1',operations,remoteAssets:{},attachments:{}})]);
+  commits.set(await contentHash(data)+'.json',data);
+ }
+ const listing=new Blob(['<d:multistatus xmlns:d="DAV:">',...[...commits.keys()].map(name=>'<d:response><d:href>'+name+'</d:href></d:response>'),'</d:multistatus>']);
+ let downloads=0,merges=0,largest=0,compact;
+ const index=new Blob([...commits.keys()].map(name=>name.slice(0,-5)+'\n'));
+ async function server(method,url,options){
+  if(method==='MKCOL')return {status:201};
+  if(method==='PROPFIND'&&options.depth==='1')return compact?{status:207,blob:compact,commitIndex:true}:{status:207,blob:listing};
+  if(method==='GET'){downloads++;return {status:200,blob:commits.get(url.split('/').pop())}}
+  throw Error('已有远端提交被重复上传');
+ }
+ const sync=()=>reconcileWebDav({endpoint,remoteId,request:server,limits:{batchOps:256},
+  merge(input,opts){merges++;largest=Math.max(largest,input.operations.length);return applyDelta(input,opts)}});
+ const before=performance.now(),first=await sync(),elapsed=Math.round(performance.now()-before);
+ check(first.pulled===count*3&&!first.pushed&&state.items.length===count&&merges>1&&largest<=256,
+  count+' 份历史提交，合并 '+merges+' 批，最大 '+largest+' 条操作，耗时 '+elapsed+' ms');
+ check(state.items.every(d=>d.pages.length===1&&!d.pages[0].strokes),'首次同步后书架只保留索引');
+ for(const n of [0,Math.floor(count/2),count-1]){
+  const doc=await ensurePages(state.items.find(d=>d.id==='book-'+n));
+  check(doc.pages[0].strokes[0].id==='ink-'+n,'保留笔迹 '+n);
+ }
+ const second=await sync(),seen=await webDavReceipts(remoteId);
+ check(!second.pulled&&!second.pushed&&downloads===count&&seen.size===count,'回执完整，再次同步不重复下载或发送');
+ compact=index.slice(0,index.size-1);
+ let rejected=false;try{await sync()}catch{rejected=true}
+ check(rejected&&(await webDavReceipts(remoteId)).size===count,'截断的目录索引不能清除旧回执');
+ compact=new Blob([index,index.slice(0,65)]);
+ const repeated=await sync();
+ check(!repeated.pulled&&!repeated.pushed&&downloads===count,'Android 流式索引兼容原目录，包括重复条目');
+ const range=IDBKeyRange.bound(['dav-inbox'],['dav-inbox',[]]);
+ check(!await request(db.transaction('journal').objectStore('journal').count(range)),'合并后没有遗留的暂存条目');
+ out.textContent+='ALL PASSED';
+}catch(e){out.textContent+='FAIL '+e.stack;document.documentElement.dataset.result='fail'}
+finally{db?.close();real.deleteDatabase(dbName)}
+</script>

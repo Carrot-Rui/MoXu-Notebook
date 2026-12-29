@@ -1,0 +1,54 @@
+<!doctype html><meta charset="utf-8"><title>墨序本机 PDF 可移植备份验收</title><pre id="result">初始化</pre>
+<script type="module">
+import {externalPdfFixture,testNativeFiles} from './large-pdf-fixture.mjs';
+import {discardPdf,isManagedPdf,localPdfFile} from './managed-pdf.js';
+const output=document.querySelector('#result'),report=[];
+const log=m=>{report.push(m);output.textContent=report.join('\n')};
+const check=(ok,m)=>{if(!ok)throw Error(m);log('PASS '+m)};
+const real=indexedDB,open=real.open.bind(real),prefix='qa-pdf-portable-'+crypto.randomUUID();
+let device='-A',handles=[];
+Object.defineProperty(window,'indexedDB',{value:{open:(name,...v)=>{const r=open(prefix+device,...v);r.addEventListener('success',()=>handles.push(r.result));return r}}});
+const options=new URLSearchParams(location.search),mib=Number(options.get('mib')||51),native=testNativeFiles();
+const cleanup=new Map();
+try{
+ const {load,state,save,withInkDatabase}=await import('./data.js');
+ const {makeBackup,readBackup,exportDelta,acknowledgeDelta,applyDelta,makeDeltaFile}=await import('./backup.js');
+ const {importPdf,withPdf}=await import('./pdf.js');
+ const source=await externalPdfFixture(mib),ref=native.add(source),nativeId=ref.fileId;
+ const storageKind=options.has('opfs')?'opfs-pdf':'native-pdf';
+ const capacity=await navigator.storage.estimate();log('可用配额 '+Math.round((capacity.quota-capacity.usage)/1048576)+' MiB');
+ await load();const doc=await importPdf(ref,null),sid=crypto.randomUUID();
+ doc.pages[1].strokes.push({id:sid,tool:'ball',points:[[2,3,.5,0],[34,55,.6,12]]});await save(doc);state.items.push(doc);
+ const full=await makeBackup();check(full.size>source.size,'完整包内含 PDF 原文');
+ const base=await exportDelta(0,{binaryAssets:true});check(Object.keys(base.attachments).length===1,'增量按 SHA-256 包含一个 PDF 原文');
+ const delta=await makeDeltaFile(base);await acknowledgeDelta(base);
+ const pg=doc.pages[1];pg.strokes=[{...pg.strokes[0],matrix:[1,0,0,1,2,4]}];await save(doc,false,{page:pg});
+ const move=await exportDelta(0,{binaryAssets:true});check(Object.keys(move.attachments).length===0,'后续笔迹移动跳过已同步 PDF');
+ const moveFile=await makeDeltaFile(move);
+ async function switchTo(id){for(const h of handles)h.close();handles=[];device=id;await load()}
+ async function verify(label){
+  const restored=state.items.find(d=>d.id===doc.id);
+  if(mib>50){
+   check(isManagedPdf(restored.pdf)&&restored.pdf.kind===storageKind&&restored.pdf.fileId!==nativeId,label+' 在目标设备重新保存为 '+storageKind+' 引用');
+   cleanup.set(restored.pdf.fileId,restored.pdf);
+  }else check(restored.pdf instanceof Blob,label+' 还原小文件 Blob');
+  check(restored.pdf.size===source.size&&restored.pages[1].strokes[0].id===sid,label+' 大小及笔迹保留');
+  const title=await withPdf(restored,async pdf=>(await pdf.getOutline())[0].title);
+  check(title==='Final page',label+' 可重新打开原始书签');
+  const rows=await withInkDatabase(({db})=>new Promise((ok,no)=>{const rq=db.transaction('attachments').objectStore('attachments').getAll();rq.onsuccess=()=>ok(rq.result);rq.onerror=()=>no(rq.error)}));
+  if(mib>50)check(rows.every(r=>!(r.blob?.size>50*1024*1024)&&!r.chunks)&&rows.some(r=>isManagedPdf(r.managed)),label+' IndexedDB 内只有文件元数据');
+ }
+ if(options.has('opfs'))delete window.MoxuAndroid;
+ await switchTo('-B');const restored=await readBackup(full);await save(null,true,null,restored);Object.assign(state,restored);
+ await switchTo('-B');await verify('完整备份');
+ await switchTo('-C');await applyDelta(delta);await switchTo('-C');await verify('增量备份');
+ check((await applyDelta(delta)).applied===0,'重复导入幂等');await applyDelta(moveFile);
+ check(state.items[0].pages[1].strokes[0].matrix[5]===4,'后续变更按原笔迹 ID 生效');
+ log(JSON.stringify({bytes:source.size,full:full.size,delta:delta.size,move:moveFile.size,nativeRangeCalls:native.stats.requests,maxRange:native.stats.largest}));document.documentElement.dataset.result='pass';
+}catch(err){log('FAIL '+(err.stack||err));document.documentElement.dataset.result='fail'}
+finally{
+ for(const h of handles)h.close();for(const id of ['-A','-B','-C'])real.deleteDatabase(prefix+id);
+ for(const ref of cleanup.values())await discardPdf(ref).catch(()=>{});
+ native.restore();
+}
+</script>

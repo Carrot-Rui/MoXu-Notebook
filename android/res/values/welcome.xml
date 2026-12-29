@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="welcome_title">欢迎使用墨序笔记</string>
+    <string name="welcome_intro">请阅读隐私政策后选择。</string>
+    <string name="welcome_local">本机存储</string>
+    <string name="welcome_local_detail">笔记、笔迹和录音保存在本机。崩溃诊断留在设备，可自行导出。</string>
+    <string name="welcome_ink">录音与手写</string>
+    <string name="welcome_ink_detail">你主动录音时才会申请麦克风权限。手写识别使用 Google\u00A0ML\u00A0Kit，下载模型需联网。</string>
+    <string name="welcome_cloud">网盘备份</string>
+    <string name="welcome_cloud_detail">使用网盘备份时才向你选择的服务发送资料。</string>
+    <string name="welcome_read">阅读隐私政策</string>
+    <string name="welcome_accept">同意并进入</string>
+    <string name="welcome_decline">不同意并退出</string>
+</resources>

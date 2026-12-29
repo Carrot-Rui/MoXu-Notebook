@@ -1,0 +1,26 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>Office 完整性验收</title>
+<pre id="out"></pre><script src="../dist/vendor/jszip.min.js"></script><script type="module">
+import {readDocument} from '../dist/import.js';
+const out=document.querySelector('#out');
+function check(v,s){if(!v)throw Error(s);out.textContent+='✓ '+s+'\n'}
+const warnings=[],opts={officeMode:'editable',onWarning:v=>warnings.push(v)};
+async function file(zip,name){return new File([await zip.generateAsync({type:'blob'})],name)}
+try{
+ const z=new JSZip();
+ z.file('word/document.xml','<document><body><p><r><t>保留正文</t><drawing><blip embed="bad"/><blip embed="missing"/><blip embed="unknown"/><blip embed="good"/></drawing></r></p></body></document>');
+ z.file('word/_rels/document.xml.rels','<Relationships><Relationship Id="bad" Target="media/bad.png"/><Relationship Id="unknown" Target="media/drawing.wmf"/><Relationship Id="good" Target="media/good.png"/></Relationships>');
+ z.file('word/media/bad.png','not an image');z.file('word/media/drawing.wmf','unsupported');
+ z.file('word/media/good.png',document.createElement('canvas').toDataURL().split(',')[1],{base64:true});
+ const word=await readDocument(await file(z,'电路图.docx'),null,opts);
+ check(word.pages[0].strokes.some(s=>s.src)&&word.pages[0].strokes.some(s=>s.text==='保留正文'),'正常图片和文字仍可编辑');
+ check(warnings.length===3&&warnings.some(s=>s.includes('解码'))&&warnings.some(s=>s.includes('wmf'))&&warnings.some(s=>s.includes('缺失')),'分别报告损坏、缺失和不支持的图片');
+ warnings.length=0;
+ const p=new JSZip();
+ p.file('ppt/presentation.xml','<presentation xmlns:r="rel"><sldIdLst><sldId r:id="ok"/><sldId r:id="lost"/></sldIdLst></presentation>');
+ p.file('ppt/_rels/presentation.xml.rels','<Relationships><Relationship Id="ok" Target="slides/slide1.xml"/></Relationships>');
+ p.file('ppt/slides/slide1.xml','<sld><cSld><spTree><sp><txBody><p><r><t>正常标题</t></r></p></txBody></sp><pic><blip embed="missing"/></pic><graphicFrame><chart/></graphicFrame></spTree></cSld></sld>');
+ const slide=await readDocument(await file(p,'测试.pptx'),null,opts);
+ check(slide.pages[0].strokes.some(s=>s.text==='正常标题')&&warnings.length===3&&warnings.some(s=>s.includes('第 2 张')),'保留可读幻灯片，报告缺失图片、图表和整张缺失的幻灯片');
+ out.textContent+='ALL PASSED';
+}catch(e){out.textContent+='FAIL '+e.stack;document.documentElement.dataset.result='fail'}
+</script></html>

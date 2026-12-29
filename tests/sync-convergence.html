@@ -1,0 +1,75 @@
+<!doctype html><meta charset="utf-8"><title>并发多设备收敛与旧备份恢复</title><pre></pre><script type="module">
+import {externalPdfFixture} from './large-pdf-fixture.mjs';
+const prefix='moxu-convergence-'+crypto.randomUUID(),open=indexedDB.open.bind(indexedDB);
+let device='A';
+indexedDB.open=(name,...args)=>open(name==='moxu-notebook-local'?prefix+device:name,...args);
+const data=await import('../dist/data.js'),{makeBackup,readBackup,exportDelta,acknowledgeDelta,applyDelta}=await import('../dist/backup.js');
+const report=document.querySelector('pre');
+function check(value,msg){if(!value)throw Error(msg);report.textContent+='PASS '+msg+'\n'}
+async function switchTo(id){
+ device=id;await data.load({shelfOnly:true});
+ const doc=data.item('book');
+ if(doc)await data.ensurePages(doc);
+ return doc;
+}
+const clip=id=>({audioId:id,startTime:19,mimeType:'audio/webm',blob:new Blob(['clip-'+id],{type:'audio/webm'})});
+const stroke=id=>({id:'ink-'+id,tool:'pen',color:'#121212',w:3,points:[[7,12,.5],[7,21,.6]]});
+const bundle=()=>exportDelta(0,{binaryAssets:true});
+async function snapshot(doc){
+ return Promise.all(doc.pages.map(async p=>({
+  id:p.id,source:p.source,alias:p.pdfAsset,size:doc.pdfAssets?.[p.pdfAsset]?.size,
+  ink:p.strokes.map(s=>s.id),clips:await Promise.all((p.recordings||[]).map(async c=>[c.audioId,await c.blob.text()]))
+ })));
+}
+try{
+ await switchTo('A');
+ const first={id:'book',type:'note',name:'多端编辑',parent:null,pages:[
+  {...data.paper(),id:'p',strokes:[stroke('base')],recordings:[clip('base')]},
+  {...data.paper(),id:'q'},{...data.paper(),id:'r'}]};
+ data.state.items.push(first);await data.save(first);
+ const base=await bundle(),full=await makeBackup();await acknowledgeDelta(base);
+ for(const id of 'BC'){await switchTo(id);await applyDelta(base)}
+ await switchTo('D');await data.save(null,true,null,await readBackup(full));
+ await acknowledgeDelta(await bundle());
+ const pdf=await externalPdfFixture(0),changes={};
+ for(const id of 'ABC'){
+  const book=await switchTo(id),p=book.pages[0],recording=clip(id);
+  p.recordings.push(recording);p.strokes.push(stroke(id));
+  book.pdfAssets={[id]:pdf};
+  book.pages.splice(1,0,{...data.paper('pdf'),id:'page-'+id,source:0,pdfAsset:id,strokes:[stroke('pdf-'+id)],recordings:[recording]});
+  await data.save(book);changes[id]=await bundle();await acknowledgeDelta(changes[id]);
+  check(changes[id].operations.some(op=>op.type==='page.add')&&changes[id].operations.some(op=>op.payload.audioChanges),'设备 '+id+' 产生页面和录音增量');
+ }
+ let baseline;
+ for(const [id,order] of Object.entries({A:'BC',B:'CA',C:'AB',D:'CBA'})){
+  await switchTo(id);
+  for(const source of order)await applyDelta(changes[source]);
+  check(!(await applyDelta(changes.A)).applied,'设备 '+id+' 重复接收幂等');
+  const doc=await switchTo(id),current=await snapshot(doc),main=current[0];
+  check(current.length===6&&main.id==='p'&&main.clips.length===4&&main.ink.length===4,'设备 '+id+' 重开后页数、首张笔迹和录音完整');
+  for(const source of 'ABC'){
+   const row=current.find(r=>r.id==='page-'+source);
+   if(row?.size!==pdf.size||row.alias!==source||row.ink[0]!=='ink-pdf-'+source||row.clips[0][1]!=='clip-'+source||
+      !main.clips.some(c=>c[0]===source&&c[1]===row.clips[0][1]))throw Error('跨页内容丢失 '+id+' / '+source);
+  }
+  baseline??=JSON.stringify(current);
+  check(JSON.stringify(current)===baseline,'设备 '+id+' 以 '+order+' 顺序接收后的页面、音频、PDF 和笔迹相同');
+ }
+ const a=await switchTo('A');
+ a.pages=a.pages.filter(p=>p.id!=='q'&&p.id!=='page-B');
+ a.pages[0].recordings=a.pages[0].recordings.filter(c=>c.audioId!=='B');
+ delete a.pdfAssets.B;await data.save(a);const deletion=await bundle();
+ const b=await switchTo('B');b.pages[0].recordings.push(clip('extra'));
+ b.pages.splice(1,0,b.pages.pop());await data.save(b);const reorder=await bundle();
+ let result;
+ for(const [id,order] of [['C',[deletion,reorder]],['D',[reorder,deletion]]]){
+  await switchTo(id);for(const pkg of order)await applyDelta(pkg);
+  const doc=await switchTo(id),rows=await snapshot(doc);
+  check(rows.length===4&&!rows.some(r=>r.id==='q'||r.id==='page-B')&&!doc.pdfAssets.B&&
+   rows[0].clips.length===4&&!rows[0].clips.some(c=>c[0]==='B')&&rows[0].clips.some(c=>c[0]==='extra'),
+   '设备 '+id+' 的离线排序及新录音不会复活已删除的页面、PDF 和录音');
+  result??=JSON.stringify(rows);check(result===JSON.stringify(rows),'设备 '+id+' 删除后仍收敛');
+ }
+ document.documentElement.dataset.result='pass';
+}catch(e){report.textContent+='FAIL '+device+' '+e.stack;document.documentElement.dataset.result='fail'}
+</script>

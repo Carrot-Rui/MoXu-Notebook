@@ -1,0 +1,11 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <provider android:name="app.moxu.notebook.PdfFixtureProvider" android:authorities="${applicationId}.fixturepdf"
+            android:exported="true" android:grantUriPermissions="true"/>
+    </application>
+    <instrumentation android:name="app.moxu.notebook.PdfStoreDeviceTest" android:targetPackage="com.moxu.notebook"/>
+    <instrumentation android:name="app.moxu.notebook.ExportLifecycleDeviceTest" android:targetPackage="com.moxu.notebook"/>
+    <instrumentation android:name="app.moxu.notebook.DavListingDeviceTest" android:targetPackage="com.moxu.notebook"/>
+    <instrumentation android:name="app.moxu.notebook.ConsentDeviceTest" android:targetPackage="com.moxu.notebook"/>
+    <instrumentation android:name="app.moxu.notebook.WebViewStartupDeviceTest" android:targetPackage="com.moxu.notebook"/>
+</manifest>

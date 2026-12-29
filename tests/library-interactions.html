@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>墨序 · 书架交互与无障碍回归</title>
+<style>body{font:15px system-ui}iframe{border:0;display:block}pre{white-space:pre-wrap}</style>
+<h1>书架交互与无障碍回归</h1>
+<pre id="log">正在打开隔离书架</pre><iframe width="960" height="680" title="独立书架"></iframe>
+<script type="module">
+const frame=document.querySelector('iframe'),log=document.querySelector('#log'),errors=[],results=[];
+const db='moxu-library-test-'+crypto.randomUUID();
+const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function wait(until){
+ const start=performance.now();
+ while(!until()){if(performance.now()-start>5000)throw Error('超时 '+until);await delay(25)}
+}
+function check(ok,label){
+ results.push((ok?'PASS ':'FAIL ')+label);if(!ok)errors.push(label);log.textContent=results.join('\n');
+}
+function isolate(name){
+ const open=indexedDB.open.bind(indexedDB);
+ indexedDB.open=(key,...args)=>open(key==='moxu-notebook-local'?name:key,...args);
+ for(const key of ['localStorage','sessionStorage']){
+  const map=new Map();
+  Object.defineProperty(window,key,{value:{getItem:k=>map.get(k)??null,setItem:(k,v)=>map.set(k,String(v)),
+   removeItem:k=>map.delete(k),key:i=>Array.from(map.keys())[i]??null,clear:()=>map.clear(),get length(){return map.size}}});
+ }
+ window.MoxuAndroid={};
+ window.loadModule=path=>import('./'+path+'.js');
+}
+async function run(){
+ const base=new URL(location.pathname.includes('/tests/')?'../dist/':'./',location.href);
+ const html=await(await fetch(new URL('index.html',base))).text();
+ frame.srcdoc=html.replace('<head>','<head><base href="'+base+'"><script>('+isolate+')('+JSON.stringify(db)+')<\/script>');
+ await wait(()=>frame.contentDocument.querySelector('.shelfHeading'));
+ const win=frame.contentWindow,dom=win.document,q=s=>dom.querySelector(s),style=el=>win.getComputedStyle(el);
+ const data=await win.loadModule('data'),ui=await win.loadModule('ui'),dialog=q('#dialog');
+ const act=name=>q('[data-act="'+name+'"]').click();
+ const search=value=>{q('#search').value=value;q('#search').dispatchEvent(new win.Event('input',{bubbles:true}))};
+ const close=async()=>{if(dialog.open)await ui.close()};
+ const view=async(w,h)=>{frame.width=w;frame.height=h;await wait(()=>win.innerWidth===w&&win.innerHeight===h);await delay(310)};
+ const rect=el=>el.getBoundingClientRect();
+ const inView=el=>rect(el).top>=0&&rect(el).bottom<=win.innerHeight&&rect(el).left>=0&&rect(el).right<=win.innerWidth;
+ const hit=el=>{const r=rect(el);return inView(el)&&el.contains(dom.elementFromPoint(r.x+r.width/2,r.y+r.height/2))};
+ const files=[{id:'dir',name:'课程',type:'folder',parent:null,created:1,updated:1},
+  ...Array.from({length:26},(_,i)=>({id:'n'+i,name:i===25?'试验'.repeat(80):'笔记'+i,type:'note',created:i+1,updated:i+1,
+   parent:i===0?'dir':null,pages:[data.paper('blank')],coverStyle:'linen',color:'#215cbc',star:i===1||i===2}))];
+ data.state.items.push(...files);await data.save(files);q('[data-nav=all]').click();
+ search('   ');
+ check(!q('[data-open=n0]')&&q('[data-open=n1]'),'仅空格不会展开所有子目录');
+ search('');q('[data-open=dir]').click();search('笔记');win.moxuHandleBack();
+ check(q('[data-open=n0]')&&!q('[data-open=n1]')&&!q('#search').value,'搜索中返回先清空查询并保留所在目录');
+ q('[data-nav=star]').click();search('笔记1');win.moxuHandleBack();
+ check(q('[data-nav=star][aria-current]')&&q('[data-open=n2]')&&!q('#search').value,'收藏中搜索返回仍在收藏');
+ q('[data-nav=all]').click();await delay(320);
+ const end=q('[data-open=n1]');end.scrollIntoView({block:'center'});end.focus({preventScroll:true});
+ const position=q('.bodyArea').scrollTop;
+ end.click();await wait(()=>q('#wetInk')?.onpointerdown);
+ win.moxuHandleBack();await wait(()=>q('.shelfMain'));await delay(320);
+ check(position>200&&hit(q('[data-open=n1]'))&&dom.activeElement===q('[data-open=n1]'),'长书架退出编辑后仍能看见并聚焦刚打开的笔记');
+ const anchor=[...dom.querySelectorAll('[data-file-id]')].find(el=>rect(el).bottom>rect(q('.bodyArea')).top+6).dataset.fileId;
+ act('rows');
+ const changing=()=>[...dom.querySelectorAll('.shelfCard[data-motion-state=page]')];
+ const count=changing().length,reduced=win.matchMedia('(prefers-reduced-motion: reduce)').matches;
+ check(reduced?count===0:count>0&&count<=16,'切换显示方式仅为可见文件播放有限的过渡动画');
+ dom.dispatchEvent(new win.Event('pointerdown'));
+ check(!changing().length&&hit(q('[data-open="'+anchor+'"]')),'点击会立即结束过渡，原先第一项仍在窗口中');
+ act('grid');await delay(320);
+ act('multi');q('[data-open=n1]').click();q('[data-options=n1]').click();act('delete');await wait(()=>!q('[data-open=n1]'));await close();
+ check(/已选\s*0/.test(q('#batchTools').textContent),'单项移走后多选计数剔除不可见文件');
+ act('multi');
+ q('[data-options=n25]').click();await delay(300);
+ check(hit(q('#dialog [data-act=close]'))&&dialog.scrollWidth<=dialog.clientWidth+1,'超长文件名不会挤出关闭按钮');
+ await close();
+ act('settings');await delay(260);
+ const second=q('[data-theme]:nth-of-type(2)');second.focus();second.click();
+ check(dom.activeElement===second&&second.getAttribute('aria-pressed')==='true','选择主题后焦点保留并报告选中状态');
+ const sw=q('#themeColor');
+ sw.value='#ffffff';sw.dispatchEvent(new win.Event('change',{bubbles:true}));
+ await close();await delay(300);
+ function contrast(el,underlay){
+  const ctx=dom.createElement('canvas').getContext('2d');
+  function L(color,base){
+   ctx.fillStyle=base||'white';ctx.fillRect(0,0,1,1);
+   ctx.fillStyle=color;ctx.fillRect(0,0,1,1);
+   const rgb=Array.from(ctx.getImageData(0,0,1,1).data).slice(0,3).map(n=>n/255).map(f=>f<=.04045?f/12.92:((f+.055)/1.055)**2.4);
+   return rgb[0]*.2126+rgb[1]*.7152+rgb[2]*.0722;
+  }
+  const a=L(style(el).color),b=L(style(el).backgroundColor,underlay&&style(underlay).backgroundColor);
+  return (Math.max(a,b)+.05)/(Math.min(a,b)+.05);
+ }
+ check(contrast(q('.shelfCreate'))>=4.5,'自选白色主题的主按钮仍有可读对比度');
+ check(contrast(q('.shelfNav .active'),q('.shelfSide'))>=4.5,'浅色主题在侧栏选中项的实际底色上仍有足够的文字对比度');
+ await view(360,640);
+ act('new');act('note');await delay(330);
+ const submit=q('#createForm [type=submit]');
+ check(hit(submit),'手机新建时不用滚过所有模板即可点创建');
+ q('#name').value='    ';q('#createForm').requestSubmit();await delay(50);
+ check(dialog.open&&(q('#name').validity.customError||dialog.querySelector('[role=alert]')?.textContent),'全空格名称给出可读的校验提示');
+ ui.toast('测试存储告警');await delay(250);
+ check([...dialog.querySelectorAll('[role=alert],[role=status]')].some(el=>el.textContent.includes('测试存储告警')&&inView(el)),'表单未关闭时失败消息处于模态层内且可见');
+ await close();await view(1100,890);
+ act('new');act('note');await delay(300);
+ const setSize=value=>{q('#paperSize').value=value;q('#paperSize').dispatchEvent(new win.Event('change',{bubbles:true}))};
+ const tab=q('[data-customize=cover]'),top=rect(tab).top;
+ tab.click();await delay(260);
+ check(Math.abs(rect(tab).top-top)<2&&hit(tab),'切换纸张和封面时分段按钮位置稳定');
+ check(q('#coverOptions .skin-plum .bindingLines')&&q('#coverOptions .skin-sand .bindingLines'),'新建窗口和书架显示同一组封面图案');
+ q('[data-customize=paper]').click();setSize('custom');q('#sizeW').value='4';
+ q('#name').value='尺寸测试';
+ check(!q('#createForm').checkValidity(),'自定义尺寸仍拦截越界数字');
+ setSize('a4');
+ check(q('#createForm').checkValidity(),'切回预设纸张后不再被隐藏的尺寸错误拦截');
+ const image=dom.createElement('canvas');image.width=image.height=24;
+ const png=await new Promise(resolve=>image.toBlob(resolve));
+ function chooseImage(id,bytes){
+  const dt=new win.DataTransfer();dt.items.add(new win.File([bytes],'test.png',{type:'image/png'}));
+  const input=q('#'+id);input.files=dt.files;input.dispatchEvent(new win.Event('change',{bubbles:true}));
+ }
+ for(const [type,id,sample] of [['custom','template','templateSample'],['photo','coverPhoto','coverPhotoPreview']]){
+  if(type==='photo')tab.click();
+  q('[data-value="'+type+'"]').click();chooseImage(id,png);
+  await wait(()=>q('#'+sample).naturalWidth===24);
+  chooseImage(id,'not an image');await delay(220);
+  check(!q('#'+id).files.length&&!q('#'+sample).getAttribute('src')&&q('#'+sample).hidden&&!!dialog.querySelector('[role=alert]'),
+   '损坏的图片不能沿用上一次的预览或进入备份 '+id);
+ }
+ async function backFromEditor(){
+  if(q('.editorShell')){await wait(()=>q('#wetInk')?.onpointerdown);win.moxuHandleBack();await wait(()=>q('.shelfMain'));await delay(260)}
+ }
+ chooseImage('template',png);chooseImage('coverPhoto',png);
+ q('#createForm').requestSubmit();await wait(()=>q('#wetInk')?.onpointerdown&&!dialog.open);
+ const withImages=data.state.items.find(x=>x.name==='尺寸测试');
+ check(withImages?.coverImage===image.toDataURL()&&withImages.pages[0].template===image.toDataURL()&&withImages.pages[0].w===595,
+  '换回有效图片后立即创建，纸张和封面同时保存且尺寸仍为 A4');
+ await backFromEditor();
+ for(const kind of ['note','folder']){
+  act('new');act(kind);
+  const name='后台保存-'+kind;
+  q('#name').value=name;q('#createForm').requestSubmit();
+  ui.close();act('settings');
+  await wait(()=>data.state.items.some(x=>x.name===name));await delay(330);
+  check(dialog.open&&q('#themeColor')&&q('.shelfMain'),'退出创建后保存完成不抢占下一窗口 '+kind);
+  await close();await backFromEditor();
+ }
+ const first=q('[data-open=n2]');
+ let mounts=0;
+ const observer=new win.MutationObserver(records=>{
+  for(const record of records)for(const node of record.addedNodes)if(node.matches?.('.editorShell'))mounts++;
+ });
+ observer.observe(q('#app'),{childList:true});
+ first.click();first.click();await wait(()=>q('#wetInk')?.onpointerdown);await delay(330);observer.disconnect();
+ check(mounts===1,'连续点开同一份笔记只挂载一个编辑器');
+ await backFromEditor();
+ q('[data-open=n2]').click();q('[data-nav=star]').click();await delay(450);
+ check(q('[data-nav=star][aria-current]')&&!q('.editorShell'),'打开过程中切到收藏不会被旧的加载结果带回编辑器');
+ await backFromEditor();q('[data-nav=all]').click();
+ await view(320,540);
+ act('multi');act('selectVisible');await delay(300);
+ check(['batchTrash','batchMove','multi'].every(k=>hit(q('[data-act="'+k+'"]')))&&q('.bodyArea').clientHeight>180,'窄屏批量操作不挤出屏幕或遮住文件');
+ act('multi');await view(812,375);act('side');await delay(330);act('side');await delay(330);
+ check(hit(q('[data-act=settings]')),'手机横向可进入设置');
+ const open=q('[data-open=n2]');open.click();await wait(()=>q('#wetInk')?.onpointerdown);await delay(300);
+ const dock=q('.primaryEditor .inkDock'),left=dock.scrollLeft;
+ dock.dispatchEvent(new win.WheelEvent('wheel',{bubbles:true,cancelable:true,deltaY:95}));
+ check(dock.scrollWidth>dock.clientWidth&&dock.scrollLeft>left,'窄窗口使用普通鼠标滚轮可访问工具栏末端');
+}
+try{await run()}catch(err){check(false,err.stack)}
+finally{
+ frame.remove();indexedDB.deleteDatabase(db);
+ log.textContent+='\n'+(errors.length?'FAIL '+errors.length:'ALL PASS '+results.length);
+ document.documentElement.dataset.result=errors.length?'fail':'pass';
+}
+</script></html>
